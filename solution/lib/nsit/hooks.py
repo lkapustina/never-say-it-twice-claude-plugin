@@ -4,13 +4,20 @@ import sys
 from typing import Sequence
 
 
+def _stdin() -> str:
+    if sys.stdin is None or sys.stdin.isatty():
+        return ""
+    return sys.stdin.buffer.read().decode("utf-8", "replace")
+
+
 def main(argv: Sequence[str]) -> int:
     name = argv[0] if argv else ""
     if name == "session-start":
         from . import session_start
 
-        text = ""
-        if sys.stdin is not None and not sys.stdin.isatty():
-            text = sys.stdin.buffer.read().decode("utf-8", "replace")
-        return session_start.run(text, os.environ, sys.stdout)
+        return session_start.run(_stdin(), os.environ, sys.stdout)
+    if name == "pre-tool-use":
+        from . import approve
+
+        return approve.run(_stdin(), os.environ, sys.stdout)
     return 0  # a hook this version does not know: do nothing, let the session go on

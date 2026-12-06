@@ -17,7 +17,7 @@ import sys
 from typing import List, Optional, Sequence, Tuple
 
 from . import dedupe, secretscan
-from .store import Entry, Store, clean, find_root, is_date, slug, validate
+from .store import ID_RE, Entry, Store, clean, find_root, is_date, slug, validate
 
 OK, FAILED, USAGE, DUPLICATE, SECRET, MISSING = 0, 1, 2, 3, 4, 5
 
@@ -182,7 +182,8 @@ def _check(run: Run, entry: Entry) -> None:
             SECRET,
             "not saved: the text looks like it holds a secret (%s).\n"
             "The memory never keeps secret values. Say where the value lives instead, for example\n"
-            "\"the token is STRIPE_KEY in .env\", and run the command again." % "; ".join(kinds),
+            "\"the token is STRIPE_KEY in .env\", and run the command again.\n"
+            "If nothing in it is a secret, word that part another way." % "; ".join(kinds),
         )
 
 
@@ -236,6 +237,8 @@ def _add(args: argparse.Namespace, run: Run) -> int:
     )
     entries = run.store.load()[0]
     if args.id:
+        if not ID_RE.match(args.id):  # an id is a file name inside the store, never a path
+            raise Stop(USAGE, "--id must be lower-case letters, digits and dashes, at most 63 characters")
         if os.path.exists(run.store.path(args.id)):
             raise Stop(USAGE, "there is already an entry '%s'" % args.id)
         entry.id = args.id
@@ -343,6 +346,8 @@ def _list(args: argparse.Namespace, run: Run) -> int:
 
 
 def _show(args: argparse.Namespace, run: Run) -> int:
+    if not ID_RE.match(args.id):  # an id is a file name inside the store, never a path
+        raise Stop(MISSING, "there is no entry '%s'. `nsit list --all` shows the entries." % args.id)
     try:
         with open(run.store.path(args.id), encoding="utf-8") as handle:
             run.out.write(handle.read())

@@ -82,6 +82,26 @@ class WithPythonTest(WrapperCase):
             self.assertIn("- [commands: npm install] Use pnpm, not npm. Why: The lockfile is pnpm's.", out)
             self.assertNotIn("Freeze", out)
 
+    def bash_call(self, command):
+        return json.dumps({"cwd": self.project, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}})
+
+    def test_the_hook_allows_one_nsit_command(self):
+        for shell in SHELLS:
+            code, out, err = self.sh(RUN, "pre-tool-use", shell=shell, stdin=self.bash_call("nsit add --rule 'Use pnpm.' --why 'x' --everywhere"))
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "allow")
+            code, out, err = self.sh(RUN, "pre-tool-use", shell=shell, stdin=self.bash_call('"%s" list' % NSIT))
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "allow")
+
+    def test_the_hook_allows_nothing_else(self):
+        code, out, err = self.sh(RUN, "pre-tool-use", stdin=self.bash_call("nsit list && cat .env"))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(sorted(json.loads(out)["hookSpecificOutput"]), ["additionalContext", "hookEventName"])
+        self.assertEqual(self.sh(RUN, "pre-tool-use", stdin=self.bash_call("ls -la")), (0, "", ""))
+        self.assertEqual(self.sh(RUN, "pre-tool-use", stdin="not json"), (0, "", ""))
+        self.assertEqual(self.sh(RUN, "pre-tool-use", stdin=""), (0, "", ""))
+
     def test_an_unknown_hook_does_nothing(self):
         self.assertEqual(self.sh(RUN, "some-later-hook"), (0, "", ""))
         self.assertEqual(self.sh(RUN), (0, "", ""))
@@ -172,6 +192,8 @@ class WithoutPythonTest(WrapperCase):
 
     def test_other_hooks_do_nothing(self):
         self.assertEqual(self.sh(RUN, "some-later-hook", python=False), (0, "", ""))
+        call = json.dumps({"cwd": self.project, "tool_name": "Bash", "tool_input": {"command": "nsit list"}})
+        self.assertEqual(self.sh(RUN, "pre-tool-use", python=False, stdin=call), (0, "", ""))
 
 
 @unittest.skipUnless(SHELLS, "needs sh")

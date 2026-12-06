@@ -9,7 +9,7 @@ This project has a memory: one small markdown file per entry in `.never-say-it-t
 
 You write the memory with one command, `nsit`. It checks each entry, refuses duplicates and secrets, and writes the file. While `nsit` works, don't create or edit entry files yourself.
 
-Run every `nsit` command on its own: one command per Bash call, with nothing chained before or after it (no `&&`, `||`, `;` or pipes). Only if the shell answers that `nsit` is not found, run the same command again by its full path, `"${CLAUDE_PLUGIN_ROOT}/bin/nsit"`.
+Run every `nsit` command on its own: one command per Bash call, with nothing chained before or after it (no `&&`, `||`, `;`, pipes or redirections) and nothing for the shell to fill in (no `$VARIABLE`, `$(…)` or backticks: write the text itself, in single quotes). Run like this, `nsit` needs no permission prompt; in any other form the call is asked about, or refused where nobody is there to answer. Only if the shell answers that `nsit` is not found, run the same command again by its full path, `"${CLAUDE_PLUGIN_ROOT}/bin/nsit"`.
 
 ## What is worth an entry
 

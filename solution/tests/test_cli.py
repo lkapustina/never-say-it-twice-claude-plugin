@@ -93,6 +93,18 @@ class AddTest(ProjectCase):
         self.assertEqual(code, 2)
         self.assertEqual(self.files(), ["pkg-manager.md"])
 
+    def test_an_id_is_never_a_path(self):
+        # Another .md file of the project is not an entry: it is neither shown nor reported as taken.
+        self.write("notes.md", "---\nrule: private notes\n---\n")
+        outside = "../../notes"
+        code, out, err = self.nsit("show", outside)
+        self.assertEqual((code, out), (5, ""))
+        self.assertNotIn("private", err)
+        code, _out, err = self.nsit("add", "--rule", "Lint before commit.", "--why", WHY, "--everywhere", "--id", outside)
+        self.assertEqual(code, 2)
+        self.assertNotIn("already an entry", err)
+        self.assertEqual(self.files(), [])
+
     def test_a_bad_date_is_refused(self):
         code, _out, err = self.nsit("add", "--rule", "Use pnpm.", "--why", WHY, "--everywhere", "--when", "yesterday")
         self.assertEqual(code, 2)
@@ -177,6 +189,27 @@ class SecretTest(ProjectCase):
         self.assertNotIn("correct-horse", err)
         self.assertEqual(self.files(), [])
         self.assertEqual(self.add("Log in to the admin with ADMIN_PASSWORD from .env."), "log-admin-admin-password-from-env")
+
+    def test_a_short_plain_password_from_the_env_file_is_refused(self):
+        self.write(".env", "DB_PASSWORD=hunter\n")
+        err = self.refused("add", "--rule", "Seed the local database as app with hunter.", "--why", WHY, "--everywhere")
+        self.assertIn("the value of DB_PASSWORD from .env", err)
+        self.assertNotIn("hunter", err)
+        self.assertEqual(self.files(), [])
+
+    def test_a_password_said_in_a_sentence_is_refused(self):
+        for rule, value in (
+            ("The admin password is swordfish for the demo box.", "swordfish"),
+            ("Demo login password: opensesame", "opensesame"),
+        ):
+            err = self.refused("add", "--rule", rule, "--why", WHY, "--everywhere")
+            self.assertNotIn(value, err)
+            self.assertIn("reads as the password itself", err)
+            self.assertIn("word that part another way", err)
+        self.assertEqual(self.files(), [])
+
+    def test_saying_where_a_secret_lives_is_kept(self):
+        self.assertEqual(self.add("The admin token is ADMIN_TOKEN in .env."), "admin-token-admin-token-env")
 
     def test_update_supersede_and_retire_refuse_secrets_too(self):
         first = self.add("Deploy with the CI token.")

@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 
 from helpers import ProjectCase, fake
@@ -43,9 +44,70 @@ class ShapesTest(unittest.TestCase):
         ):
             self.assertTrue(secretscan.scan(text), text)
 
+    # A password said in a sentence, with no digit or symbol in it to give it away.
+    SAID = [
+        ("The admin password is swordfish for the demo box.", "swordfish"),
+        ("Demo login password: opensesame", "opensesame"),
+        ("The password for the demo box is swordfish.", "swordfish"),
+        ("The staging db password is now hunter.", "hunter"),
+        ("The admin password is SWORDFISH.", "SWORDFISH"),
+        ("The password was swordfish until last week.", "swordfish"),
+        ("Log in with the password 'swordfish'.", "swordfish"),
+        ("Use swordfish as the admin password on the demo box.", "swordfish"),
+        ("Demo box credentials: admin/swordfish", "swordfish"),
+        ("The credentials are admin / swordfish", "admin"),
+        ("The passphrase is correct horse battery staple", "correct"),
+        ("the token is opensesame", "opensesame"),
+        ("The API key is letmein.", "letmein"),
+        ("the secret key is swordfish", "swordfish"),
+        ("pwd: swordfish", "swordfish"),
+        ("AUTH_PASSWORD=hunter", "hunter"),
+        ("PASSWORD=HUNTER", "HUNTER"),
+    ]
+
+    def test_a_password_said_in_a_sentence_is_found(self):
+        for text, value in self.SAID:
+            found = secretscan.scan(text)
+            self.assertTrue(found, text)
+            for kind in found:
+                self.assertNotIn(value, kind, text)
+
+
+    def test_a_very_long_word_does_not_stall_the_scan(self):
+        # An entry file may be up to 64 KB; the scan runs at every session start.
+        for text in ("a" * 60000, "aB3-" * 15000, "a." * 30000, "password is the " * 3750):
+            started = time.time()
+            secretscan.scan(text)
+            self.assertLess(time.time() - started, 2.0, text[:8])
+
 
 class NoFalseAlarmTest(unittest.TestCase):
     TEXTS = [
+        "The admin token is ADMIN_TOKEN in .env.",
+        "The db password is PGPASSWORD in the environment.",
+        "The password is in the vault.",
+        "The password for staging is in .env.staging.",
+        "The db password is the one in 1Password.",
+        "Never put the password in the repo because staging is public.",
+        "The API key is per-environment; ask ops for yours.",
+        "API key: ask Marta",
+        "The token is short-lived and refreshed by the client.",
+        "The token is opaque.",
+        "The token is not logged anywhere.",
+        "The deploy token is rotated every 90 days.",
+        "The token for CI is DEPLOY_TOKEN.",
+        "If the token is expired, call /auth/refresh.",
+        "Passwords are hashed with argon2id.",
+        "The secret is managed by Doppler.",
+        "The secret is to keep PRs small.",
+        "Secrets are in Vault: never in the repo.",
+        "credentials: see the team vault",
+        "The access key is scoped to the uploads bucket.",
+        "Use the CI secret as the admin password.",
+        "auth is cookie-based, no JWT in local storage.",
+        "Token: JWT",
+        "password: required",
+        "password rules: at least 12 characters",
         "Run the tests with pnpm test, never npm test.",
         "The Stripe key is STRIPE_SECRET_KEY in .env; never paste its value.",
         "The token is read from process.env.API_TOKEN at start-up.",
@@ -121,8 +183,35 @@ class ProjectSecretsTest(ProjectCase):
         self.write(
             ".env",
             "DEBUG=true\nHOST=localhost\nAPP_NAME=my-cool-app\nAUTH_PROVIDER=google\nTOKEN_TTL=3600\n"
-            "KEY_FILE=/etc/app/key.pem\nAPI_URL=https://api.example.com/v1\nOTHER_TOKEN=${API_TOKEN}\n",
+            "KEY_FILE=/etc/app/key.pem\nAPI_URL=https://api.example.com/v1\nOTHER_TOKEN=${API_TOKEN}\n"
+            "SORT_KEY=name\nCACHE_KEY_PREFIX=myapp\nAUTH_MODE=session\nKEYCLOAK_REALM=acme\nSSH_KEY=~/.ssh/id_deploy\n",
         )
+        self.assertEqual(self.known(), [])
+
+    def test_a_short_plain_value_under_a_secret_name_is_guarded(self):
+        self.write(".env", "DB_PASSWORD=hunter\n")
+        self.assertEqual([(name, where) for name, _value, where in self.known()], [("DB_PASSWORD", ".env")])
+        found = secretscan.scan("Log in to the staging db with hunter.", self.known())
+        self.assertEqual(found, ["the value of DB_PASSWORD from .env"])
+        # A short plain word has to stand on its own to count.
+        self.assertEqual(secretscan.scan("The hunters module is legacy; headhunter.py is next.", self.known()), [])
+
+    def test_names_that_hold_the_secret_itself(self):
+        self.write(
+            ".env",
+            "DB_PASS=swordfish\ndbPassword=opensesame\nPGPASSWORD=letmein\nDB_PASSWORD_PROD=hunter\nSTRIPE_KEY=abcd\n"
+            "ADMIN_PASSWORD=1234\nSESSION_SECRET=/x7Yq\n",
+        )
+        self.write(".npmrc", "//registry.example.org/:_authToken=sesame\nsave-exact=true\n")
+        names = [name for name, _value, _where in self.known()]
+        self.assertEqual(
+            names,
+            ["DB_PASS", "dbPassword", "PGPASSWORD", "DB_PASSWORD_PROD", "STRIPE_KEY", "ADMIN_PASSWORD", "SESSION_SECRET", "//registry.example.org/:_authToken"],
+        )
+
+    def test_a_value_that_is_an_everyday_word_is_not_guarded(self):
+        # Guarding these would refuse every rule that says "test", "admin" or "postgres".
+        self.write(".env", "DB_PASSWORD=test\nPOSTGRES_PASSWORD=postgres\nADMIN_PASSWORD=admin\nJWT_SECRET=secret\nAPI_KEY=dev\n")
         self.assertEqual(self.known(), [])
 
     def test_a_known_value_is_found_whatever_it_looks_like(self):

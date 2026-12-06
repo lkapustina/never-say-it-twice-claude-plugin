@@ -64,6 +64,20 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" session-start')
         self.assertNotIn("matcher", group)  # every start: new, resumed, cleared, compacted
 
+    def test_the_approval_hook_runs_before_bash_calls_only(self):
+        hooks = json.loads(self.read("hooks", "hooks.json"))
+        (group,) = hooks["hooks"]["PreToolUse"]
+        self.assertEqual(group["matcher"], "Bash")  # only letters: an exact tool name, not a pattern
+        (handler,) = group["hooks"]
+        self.assertEqual(handler["type"], "command")  # no model call decides this
+        self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" pre-tool-use')
+        self.assertEqual(sorted(hooks["hooks"]), ["PreToolUse", "SessionStart"])
+
+    def test_the_hook_finds_the_command_it_approves(self):
+        from nsit import approve
+
+        self.assertTrue(os.path.samefile(approve.OUR_NSIT, os.path.join(SOLUTION, "bin", "nsit")))
+
     def test_the_skill_has_a_name_and_says_when_to_use_it(self):
         text = self.read("skills", "remember", "SKILL.md")
         self.assertTrue(text.startswith("---\nname: remember\ndescription: "))

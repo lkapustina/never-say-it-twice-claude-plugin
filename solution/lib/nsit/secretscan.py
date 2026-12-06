@@ -2,7 +2,7 @@
 
 Every text the write command is about to keep goes through scan(). It looks for
   - the shapes of well-known keys and tokens,
-  - `password=...`-style assignments,
+  - a value written next to a secret's name: `password=...`, "the password is ...",
   - long random-looking strings,
   - the actual values in the project's own .env files and in the environment.
 A finding names the kind of secret and never repeats its value.
@@ -31,21 +31,60 @@ _SHAPES = [
     ("a Slack webhook address", r"hooks\.slack\.com/services/[A-Za-z0-9/]{10,}"),
     ("a Google API key", r"\bAIza[0-9A-Za-z_-]{30,}"),
     ("a JSON web token", r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}"),
-    ("an address with a password in it", r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),
+    ("an address with a password in it", r"://[^/\s:@]+:[^/\s@]+@"),
     ("an Authorization header value", r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}"),
     ("a long hex string (a key, or a full hash: use a short one)", r"(?<![0-9A-Za-z])[0-9a-fA-F]{32,}(?![0-9A-Za-z])"),
 ]
 _SHAPES = [(kind, re.compile(pattern)) for kind, pattern in _SHAPES]
 
-# `password = hunter2`, `API_KEY: abc123`, `the token is abc123`
+# A secret word with a value written next to it:
+#   `password = hunter2`, `API_KEY: abc123`, `the token is abc123`, `the password for the demo box is swordfish`
 _ASSIGNED = re.compile(
-    r"(?i)(passw(?:or)?d|passwd|pwd|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|credentials?|auth)"
-    r"[A-Za-z0-9_]*(\s*=\s*|\s*:\s*|\s+is\s+)[\"']?([^\s\"',;)]+)"
+    r"(?i)(?P<name>(?:passw(?:or)?d|passwd|pwd|passphrase|passcode|secret(?:[ _-]?key)?|token|api[ _-]?key"
+    r"|access[ _-]?key|private[ _-]?key|credentials?|creds|auth)(?:s|[_0-9][A-Za-z0-9_]*)?)"
+    r"(?:\s+(?:for|to|on|of)(?:\s+(?!(?:because|and|but|or|so|if|when|while|since|that|which|then)\b)[\w'/-]+){1,4}?)?"
+    r"(?P<separator>\s*(?:=>?|->|:)\s*|\s+(?:is|are|was|were)\s+)"
+    r"(?:(?:now|still|just|currently|simply|actually|always|set\s+to|equal\s+to|called)\s+)*"
+    r"[\"'`]?(?P<value>[^\s\"'`,;)]+)"
 )
+# `the password "swordfish"`
+_QUOTED = re.compile(r"(?i)(?P<name>passw(?:or)?ds?|passwd|pwd|passphrase|passcode)\s+[\"'`](?P<value>[^\s\"'`]+)[\"'`]")
+# `swordfish as the admin password`
+_NAMED_AFTER = re.compile(
+    r"(?i)(?<![^\s\"'`,;(])[\"'`]?(?P<value>[^\s\"'`,;(]+)[\"'`]?(?P<rest>\s+as\s+(?:the|a|an|its|his|her|their|our|your|my)\s+"
+    r"(?:[\w-]+\s+){0,2}?(?:passw(?:or)?d|passphrase|passcode))\b"
+)
+# The words that say the value next to them is the secret itself. `auth` alone is not one:
+# "auth is cookie-based" is ordinary talk.
+_SAYS_SECRET = re.compile(r"(?i)pass|pwd|secret|token|key|cred")
+_SAYS_PASSWORD = re.compile(r"(?i)pass|pwd")
 _NOT_A_VALUE = frozenset(
     """
     true false yes no on off none null nil undefined required optional missing unset empty enabled
     disabled basic bearer digest oauth changeme example placeholder redacted removed secret
+    """.split()
+)
+# What ordinarily follows "the password is" or "token:" when no value is given: "stored in the
+# vault", "read from the environment", "not committed". Any other word there is taken for the value.
+# Kept to words that say where a secret lives or how it is handled: a word missing here costs a
+# reworded sentence, a word too many could let a real password through.
+_ORDINARY = frozenset(
+    """
+    a an the this that these those its their our your my
+    in on at by for from to into under inside within with without via through per as of
+    what whatever where wherever which when how why if and or but so then than there here
+    it they we you one any some each every all both another other
+    not no never always only also now still already just
+    see ask check use get look
+    stored kept saved held read loaded set defined configured managed handled provided supplied
+    injected passed taken fetched pulled generated created derived issued rotated refreshed renewed
+    revoked expired hashed salted encrypted masked redacted hidden required needed optional mandatory
+    missing empty unset shared sent checked validated verified scoped restricted limited valid invalid
+    used reused mounted exposed committed ignored logged printed written entered typed prompted
+    requested expected allowed forbidden documented described listed available visible stale gone
+    minimum maximum value string variable opaque different
+    per-environment per-user per-tenant per-project read-only short-lived long-lived case-sensitive
+    auto-generated one-time single-use n/a
     """.split()
 )
 
@@ -56,10 +95,34 @@ _SECRET_NAME = re.compile(
     r"(?i)key|token|secret|passw|pwd|credential|auth|private|signature|salt|dsn|cert|webhook|bearer|jwt"
     r"|(?:^|[_.-])(?:pass|cred|creds|pat)(?:$|[_.-])"
 )
+# A name is read word by word: DB_PASSWORD, dbPassword and db.password are all "db" + "password".
+_NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_SECRET_WORDS = frozenset("key keys pass pwd pw pat salt cred creds".split())
+_SECRET_ENDINGS = (
+    "password", "passwords", "passwd", "passphrase", "secret", "secrets", "token", "tokens",
+    "credential", "credentials", "apikey", "secretkey", "accesskey", "privatekey",
+)
+# SORT_KEY=name, CACHE_KEY=users: keys of data, not of locks.
+_PLAIN_KEYS = frozenset("primary sort partition foreign cache index lookup range row group shard routing hot shortcut object json map".split())
+# TOKEN_TTL=3600, AUTH_PROVIDER=google, KEY_FILE=...: the last word says the value is about the secret, not the secret.
+_ABOUT_A_SECRET = frozenset(
+    """
+    ttl file path dir url uri host port type name id length len min max size policy hash hashing algo algorithm alg
+    expiry expires expiration timeout lifetime header prefix suffix provider method mode enabled
+    disabled required count limit rounds version env var field param endpoint issuer audience scope
+    scopes realm domain location source store backend service format encoding rotation days hours
+    minutes seconds user username email
+    """.split()
+)
+# Values nobody would call a secret, even as a password: guarding one of these would refuse
+# every rule that mentions the word ("run pnpm test", "the admin page", "use postgres 16").
 _HARMLESS = frozenset(
     """
     true false yes no on off null none nil undefined localhost development production staging test
     testing debug info warn warning error local default changeme example
+    password passwd secret token key postgres postgresql mysql mariadb mongo mongodb redis rabbitmq
+    root admin administrator user guest demo dev prod docker app api basic bearer oauth dummy fake
+    sample placeholder public private
     """.split()
 )
 _ENV_FILE_LIMIT = 200 * 1024
@@ -91,17 +154,39 @@ def _placeholder(value: str) -> bool:
         return True
     if re.match(r"^[A-Za-z_]+(?:\.[A-Za-z_]+)+(?:\(\))?$", value):
         return True
-    return bool(re.match(r"^[A-Z][A-Z_]*$", value))
+    if not re.match(r"^[A-Z][A-Z_]*$", value):
+        return False
+    # All capitals: the name of a variable (ADMIN_TOKEN, PGPASSWORD) or an abbreviation (JWT, SSO).
+    # A longer plain word in capitals, like SWORDFISH, can be the value itself.
+    if "_" in value or len(value) <= 5:
+        return True
+    return bool(re.search(r"(?:PASSWORD|PASSWD|PWD|TOKEN|SECRET|APIKEY|SECRETKEY|ACCESSKEY|PRIVATEKEY)$", value))
+
+
+def _reads_as_value(value: str) -> bool:
+    """Whether the word next to "the password is" can be the password itself."""
+    if _placeholder(value) or value.lower() in _ORDINARY or len(value) < 4:
+        return False
+    if value.startswith(("~/", "./", "../")) or re.match(r"^/[^/]+/", value):
+        return False  # a file
+    return not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://[^@]+$", value)  # an address with no password in it
+
+
+def _pointed_out(kind: str, where: str) -> str:
+    """Names the place, never the value, so that a sentence refused by mistake can be reworded."""
+    return "the word %s, which reads as the %s itself" % (where, kind)
 
 
 def _assigned(text: str) -> List[str]:
     for match in _ASSIGNED.finditer(text):
-        word, separator, value = match.group(1).lower(), match.group(2).strip(), match.group(3).rstrip(".")
+        name, separator = match.group("name"), match.group("separator").strip()
+        value = match.group("value").rstrip(".!?:")
         if _placeholder(value):
             continue
+        kind = "password" if _SAYS_PASSWORD.search(name) else "secret"
         digit = any(char.isdigit() for char in value)
         if separator == "=":
-            if word.startswith(("pass", "pwd")):
+            if kind == "password":
                 found = len(value) >= 4
             else:
                 mixed = value != value.lower() and value != value.upper()
@@ -109,7 +194,19 @@ def _assigned(text: str) -> List[str]:
         else:
             found = digit and len(value) >= 6
         if found:
-            return ["a %s written out next to its name" % ("password" if word.startswith(("pass", "pwd")) else "secret")]
+            return ["a %s written out next to its name" % kind]
+        # "the password is swordfish", "token: opensesame": no digit, and still the value.
+        last = [word.lower() for word in _NAME_WORD.findall(name)][-1:]
+        if separator != "=" and _SAYS_SECRET.search(name) and last[0] not in _ABOUT_A_SECRET and _reads_as_value(value):
+            between = " ..." if match.end("name") != match.start("separator") else ""
+            lead = name + between + (separator if separator == ":" else " " + separator)
+            return [_pointed_out(kind, 'after "%s"' % lead)]
+    for match in _QUOTED.finditer(text):
+        if _reads_as_value(match.group("value")):
+            return [_pointed_out("password", 'in quotes after "%s"' % match.group("name"))]
+    for match in _NAMED_AFTER.finditer(text):
+        if _reads_as_value(match.group("value")):
+            return [_pointed_out("password", 'before "%s"' % " ".join(match.group("rest").split()))]
     return []
 
 
@@ -129,15 +226,32 @@ def _random_looking(text: str) -> List[str]:
     return []
 
 
+def _names_the_secret(name: str) -> bool:
+    """DB_PASSWORD, authToken, STRIPE_KEY: a name whose value is the secret itself."""
+    words = [word.lower() for word in _NAME_WORD.findall(name)]
+    if not words or words[-1] in _ABOUT_A_SECRET:
+        return False
+    for index, word in enumerate(words):
+        if word in ("key", "keys") and index and words[index - 1] in _PLAIN_KEYS:
+            continue
+        if word in _SECRET_WORDS or word.endswith(_SECRET_ENDINGS):
+            return True
+    return False
+
+
 def _worth_guarding(name: str, value: str) -> bool:
     """Whether a value from an .env file is one the store must never repeat."""
     if len(value) < 4 or value.lower() in _HARMLESS:
         return False
     if value.startswith(("${", "$(", "<", "{{")) or re.match(r"^\$[A-Za-z_]\w*$", value):
         return False
+    if value.startswith(("./", "../", "~/")) or re.match(r"^/[^/]+/", value):
+        return False  # a file
+    if _names_the_secret(name):
+        return True  # DB_PASSWORD=hunter: short and plain, and still the password
     if value.isdigit() and len(value) < 8:
         return False
-    if value.startswith(("/", "./", "../", "~/")):
+    if value.startswith("/"):
         return False
     if _SECRET_NAME.search(name):
         return not re.match(r"^[a-z]{1,7}$", value)
@@ -210,11 +324,18 @@ def project_secrets(root: str, environ: Optional[dict] = None) -> List[Known]:
     return known
 
 
+def _repeats(text: str, value: str) -> bool:
+    """Whether `text` holds `value`. A short plain word has to stand on its own: "hunter" is not found in "hunters"."""
+    if len(value) >= 8 or not value.isalnum():
+        return value in text
+    return re.search(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(value), text) is not None
+
+
 def scan(text: str, known: Sequence[Known] = ()) -> List[str]:
     """The kinds of secret found in `text`. Empty when it is clean."""
     found = []  # type: List[str]
     for name, value, where in known:
-        if value in text:
+        if _repeats(text, value):
             found.append("the value of %s from %s" % (name, where))
     found += [kind for kind, shape in _SHAPES if shape.search(text)]
     found += _assigned(text)
