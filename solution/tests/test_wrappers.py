@@ -1,0 +1,191 @@
+"""The sh wrappers, run for real: bin/nsit and hooks/run.sh, with and without python3."""
+import json
+import os
+import shutil
+import subprocess
+import unittest
+
+from helpers import SOLUTION, WHY, ProjectCase
+
+NSIT = os.path.join(SOLUTION, "bin", "nsit")
+RUN = os.path.join(SOLUTION, "hooks", "run.sh")
+NEEDED = ("dirname", "awk", "head")  # everything the wrappers use besides the shell and python3
+
+SHELLS = [[shutil.which("sh")]] if shutil.which("sh") else []
+if shutil.which("busybox"):
+    SHELLS.append([shutil.which("busybox"), "sh"])
+
+
+@unittest.skipUnless(SHELLS and all(shutil.which(tool) for tool in NEEDED), "needs sh, dirname, awk and head")
+class WrapperCase(ProjectCase):
+    def setUp(self):
+        ProjectCase.setUp(self)
+        # A PATH with the few tools the wrappers need and no python3 at all.
+        self.bare = os.path.join(self.root, "bare-bin")
+        os.makedirs(self.bare)
+        for tool in NEEDED:
+            os.symlink(shutil.which(tool), os.path.join(self.bare, tool))
+        self.project = os.path.join(self.root, "project")
+        os.makedirs(self.project)
+        self.store.__init__(self.project)
+
+    def sh(self, script, *argv, **options):
+        python = options.get("python", True)
+        env = {"PATH": os.environ["PATH"] if python else self.bare, "HOME": self.root, "USER": "tester"}
+        env.update(options.get("env", {"CLAUDE_PROJECT_DIR": self.project}))
+        done = subprocess.run(
+            options.get("shell", SHELLS[0]) + [script] + list(argv),
+            cwd=options.get("cwd", self.project),
+            env=env,
+            input=options.get("stdin", json.dumps({"cwd": self.project, "hook_event_name": "SessionStart", "source": "startup"})),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=60,
+        )
+        return done.returncode, done.stdout, done.stderr
+
+    def two_entries(self):
+        code, _out, err = self.sh(NSIT, "add", "--rule", "Use pnpm, not npm.", "--why", "The lockfile is pnpm's.", "--command", "npm install")
+        self.assertEqual(code, 0, err)
+        code, _out, err = self.sh(NSIT, "add", "--rule", "Freeze the API.", "--why", WHY, "--everywhere", "--until", "v2 ships")
+        self.assertEqual(code, 0, err)
+        code, _out, err = self.sh(NSIT, "retire", "freeze-api", "--why", "v2 shipped.")
+        self.assertEqual(code, 0, err)
+
+
+class WithPythonTest(WrapperCase):
+    def test_the_command_writes_into_the_project(self):
+        self.two_entries()
+        self.assertEqual(self.files(), ["freeze-api.md", "use-pnpm-not-npm.md"])
+        code, out, _err = self.sh(NSIT, "list")
+        self.assertEqual((code, out), (0, "use-pnpm-not-npm  [commands: npm install]  Use pnpm, not npm.\n"))
+
+    def test_exit_codes_reach_the_caller(self):
+        self.two_entries()
+        self.assertEqual(self.sh(NSIT, "add", "--rule", "use pnpm not npm", "--why", WHY, "--everywhere")[0], 3)
+        self.assertEqual(self.sh(NSIT, "show", "no-such")[0], 5)
+        self.assertEqual(self.sh(NSIT, "frobnicate")[0], 2)
+
+    def test_arguments_with_quotes_and_spaces_arrive_whole(self):
+        rule = "Don't say \"it's fine\"; check $HOME and `date` first."
+        code, _out, err = self.sh(NSIT, "add", "--rule", rule, "--why", WHY, "--everywhere", "--id", "check-first")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.store.get("check-first").rule, rule)
+
+    def test_the_hook_prints_the_index(self):
+        self.two_entries()
+        for shell in SHELLS:
+            code, out, err = self.sh(RUN, "session-start", shell=shell)
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("1 entry agreed in earlier sessions", out)
+            self.assertIn("- [commands: npm install] Use pnpm, not npm. Why: The lockfile is pnpm's.", out)
+            self.assertNotIn("Freeze", out)
+
+    def test_an_unknown_hook_does_nothing(self):
+        self.assertEqual(self.sh(RUN, "some-later-hook"), (0, "", ""))
+        self.assertEqual(self.sh(RUN), (0, "", ""))
+
+    def test_the_wrappers_work_from_any_folder_and_through_a_path_with_spaces(self):
+        copy = os.path.join(self.root, "my plugins", "never say it twice")
+        shutil.copytree(SOLUTION, copy, ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        code, out, err = self.sh(os.path.join(copy, "bin", "nsit"), "list", cwd=self.root)
+        self.assertEqual((code, out, err), (0, "no entries yet\n", ""))
+        code, out, err = self.sh(os.path.join(copy, "hooks", "run.sh"), "session-start", cwd=self.root)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Nothing is stored for this project yet.", out)
+
+    def test_python_is_started_isolated(self):
+        # A module planted in the project must not be imported instead of the standard library.
+        self.write("project/json.py", "raise SystemExit('planted module was imported')\n")
+        self.write("project/nsit/__init__.py", "raise SystemExit('planted package was imported')\n")
+        code, out, err = self.sh(RUN, "session-start", env={"CLAUDE_PROJECT_DIR": self.project, "PYTHONPATH": self.project})
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("# Project memory", out)
+
+
+class WithoutPythonTest(WrapperCase):
+    def test_the_session_still_gets_the_stored_entries(self):
+        self.two_entries()
+        for shell in SHELLS:
+            code, out, err = self.sh(RUN, "session-start", python=False, shell=shell)
+            self.assertEqual((code, err), (0, ""))
+            self.assertTrue(out.startswith("# Project memory (never-say-it-twice)\n"))
+            self.assertIn("python3 (3.8 or newer) was not found", out)
+            self.assertIn('- use-pnpm-not-npm\n  rule: "Use pnpm, not npm."\n  why: "The lockfile is pnpm\'s."\n', out)
+            self.assertIn('  applies: scoped\n  commands: ["npm install"]\n', out)
+            self.assertNotIn("freeze-api", out)  # retired
+            self.assertIn('"By hand" in the never-say-it-twice:remember skill', out)
+            self.assertLessEqual(len(out), 9000)
+
+    def test_an_empty_project(self):
+        code, out, err = self.sh(RUN, "session-start", python=False)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Nothing is stored for this project yet.", out)
+
+    def test_hand_written_and_odd_files(self):
+        self.write("project/.never-say-it-twice/entries/by-hand.md", "---\nid: by-hand\nstatus: active\nrule: Use tabs\nwhy: make needs them\n---\n\nrule: this line is in the notes, not the header\n")
+        self.write("project/.never-say-it-twice/entries/README.md", "# not an entry\nstatus: active\nrule: nope\n")
+        code, out, _err = self.sh(RUN, "session-start", python=False)
+        self.assertEqual(code, 0)
+        self.assertIn("- by-hand\n  rule: Use tabs\n  why: make needs them\n", out)
+        self.assertNotIn("nope", out)
+        self.assertNotIn("in the notes", out)
+
+    def test_the_output_stays_under_the_cap(self):
+        for number in range(200):
+            self.write("project/.never-say-it-twice/entries/rule-%03d.md" % number, "---\nstatus: active\nrule: Rule %d %s\nwhy: because\n---\n" % (number, "x" * 80))
+        code, out, _err = self.sh(RUN, "session-start", python=False)
+        self.assertEqual(code, 0)
+        self.assertLessEqual(len(out), 9000)
+
+    def test_the_shell_finds_the_same_store_as_python(self):
+        self.two_entries()
+        os.makedirs(os.path.join(self.project, ".git"))
+        inside = os.path.join(self.project, "packages", "api")
+        os.makedirs(inside)
+        env = {"CLAUDE_PROJECT_DIR": inside}
+        with_python = self.sh(RUN, "session-start", env=env, cwd=inside)[1]
+        without = self.sh(RUN, "session-start", env=env, cwd=inside, python=False)[1]
+        self.assertIn("Use pnpm, not npm.", with_python)
+        self.assertIn("Use pnpm, not npm.", without)
+        shutil.rmtree(os.path.join(self.project, ".git"))  # no repository: a store above is not used
+        self.assertIn("Nothing is stored", self.sh(RUN, "session-start", env=env, cwd=inside)[1])
+        self.assertIn("Nothing is stored", self.sh(RUN, "session-start", env=env, cwd=inside, python=False)[1])
+
+    def test_the_write_command_says_what_to_do_instead(self):
+        code, out, err = self.sh(NSIT, "add", "--rule", "Use pnpm.", "--why", WHY, "--everywhere", python=False)
+        self.assertEqual((code, out), (127, ""))
+        self.assertIn("python3 (3.8 or newer) was not found", err)
+        self.assertIn('"By hand" in the never-say-it-twice:remember skill', err)
+        self.assertEqual(self.files(), [])
+
+    def test_a_python_that_is_too_old_counts_as_missing(self):
+        old = os.path.join(self.bare, "python3")
+        with open(old, "w") as handle:
+            handle.write("#!/bin/sh\nexit 1\n")  # what `python3 -c '...version check...'` does on 3.7
+        os.chmod(old, 0o755)
+        code, out, _err = self.sh(RUN, "session-start", python=False)
+        self.assertEqual(code, 0)
+        self.assertIn("python3 (3.8 or newer) was not found", out)
+        self.assertEqual(self.sh(NSIT, "list", python=False)[0], 127)
+
+    def test_other_hooks_do_nothing(self):
+        self.assertEqual(self.sh(RUN, "some-later-hook", python=False), (0, "", ""))
+
+
+@unittest.skipUnless(SHELLS, "needs sh")
+class SyntaxTest(unittest.TestCase):
+    def test_the_shell_files_parse(self):
+        for path in (NSIT, RUN, os.path.join(SOLUTION, "lib", "find-python.sh")):
+            for shell in SHELLS:
+                done = subprocess.run(shell + ["-n", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+                self.assertEqual((done.returncode, done.stdout), (0, ""), path)
+
+    def test_the_commands_are_executable(self):
+        self.assertTrue(os.access(NSIT, os.X_OK))
+        self.assertTrue(os.access(RUN, os.X_OK))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,228 @@
+import os
+import stat
+import unittest
+
+from helpers import ProjectCase
+
+from nsit.store import Entry, Store, clean, find_root, format_entry, parse_entry, slug, validate
+
+
+def entry(**fields):
+    base = dict(id="use-pnpm", rule="Use pnpm.", why="The lockfile is pnpm's.", who="Ada Example", when="2026-12-06", source="chat")
+    base.update(fields)
+    return Entry(**base)
+
+
+class FormatTest(unittest.TestCase):
+    def test_an_entry_says_everything_it_must(self):
+        text = format_entry(entry(commands=["npm test"], until="the redesign is merged"))
+        self.assertEqual(
+            text,
+            "---\n"
+            "id: use-pnpm\n"
+            "status: active\n"
+            'rule: "Use pnpm."\n'
+            'why: "The lockfile is pnpm\'s."\n'
+            'who: "Ada Example"\n'
+            "when: 2026-12-06\n"
+            "applies: scoped\n"
+            'commands: ["npm test"]\n'
+            'until: "the redesign is merged"\n'
+            'source: "chat"\n'
+            "---\n",
+        )
+
+    def test_an_unscoped_entry_says_everywhere(self):
+        text = format_entry(entry())
+        self.assertIn("applies: everywhere\n", text)
+        self.assertNotIn("paths:", text)
+
+    def test_awkward_text_survives_a_round_trip(self):
+        rule = 'Say "no": never use `rm -rf` # really, C:\\temp too – naïve ☃ [x] {y}'
+        first = entry(rule=rule, paths=["src/**/*.{ts,tsx}", "docs/a, b.md"], tasks=["release: prod"])
+        second, problems = parse_entry(format_entry(first))
+        self.assertEqual(problems, [])
+        self.assertEqual(second.rule, rule)
+        self.assertEqual(second.paths, ["src/**/*.{ts,tsx}", "docs/a, b.md"])
+        self.assertEqual(second.tasks, ["release: prod"])
+        self.assertEqual(format_entry(second), format_entry(first))
+
+    def test_unknown_lines_and_notes_are_kept(self):
+        text = '---\nid: x\nstatus: active\nrule: "R."\nwhy: "W."\nwho: "A"\nwhen: 2026-12-06\napplies: everywhere\nuntil: ""\nsource: "chat"\ncheck: date 2027-01-01\n---\n\nSome notes.\nSecond line.\n'
+        parsed, problems = parse_entry(text)
+        self.assertEqual(problems, [])
+        self.assertEqual(parsed.extra, [("check", "date 2027-01-01")])
+        self.assertEqual(format_entry(parsed), text)
+
+
+class ParseTest(unittest.TestCase):
+    def test_an_entry_written_by_hand_loads(self):
+        text = (
+            "---\n"
+            "id: tabs-in-makefiles\n"
+            "status: active\n"
+            "rule: Use tabs in Makefiles: make needs them\n"
+            "why: 'make rejects spaces'\n"
+            "who: Ada\n"
+            "when: 2026-12-06\n"
+            "applies: scoped\n"
+            "paths: Makefile, **/*.mk\n"
+            "tasks: [build, release]\n"
+            "until:\n"
+            "source: chat\n"
+            "---\n"
+        )
+        parsed, problems = parse_entry(text)
+        self.assertEqual(problems, [])
+        self.assertEqual(parsed.rule, "Use tabs in Makefiles: make needs them")
+        self.assertEqual(parsed.why, "make rejects spaces")
+        self.assertEqual(parsed.paths, ["Makefile", "**/*.mk"])
+        self.assertEqual(parsed.tasks, ["build", "release"])
+        self.assertEqual(parsed.until, "")
+        self.assertEqual(validate(parsed), [])
+
+    def test_a_file_that_is_not_an_entry(self):
+        self.assertEqual(parse_entry("# Notes\n")[0], None)
+        self.assertEqual(parse_entry("---\nid: x\n")[0], None)
+
+    def test_bad_lines_are_reported_not_fatal(self):
+        parsed, problems = parse_entry("---\nrule: A\nthis is not a pair\nrule: B\n---\n")
+        self.assertEqual(parsed.rule, "A")
+        self.assertEqual(problems, ["line 3 is not 'key: value'", "'rule' is there twice"])
+
+
+class ValidateTest(unittest.TestCase):
+    def test_a_good_entry_has_no_problems(self):
+        self.assertEqual(validate(entry()), [])
+
+    def test_what_must_be_there(self):
+        problems = validate(entry(why="", who="", when="6 Dec"))
+        self.assertEqual(problems, ["'why' is empty", "'who' is empty", "'when' must be a date like 2026-12-06"])
+
+    def test_dates_are_real_dates(self):
+        self.assertIn("'when' must be a date like 2026-12-06", validate(entry(when="2026-02-30")))
+
+    def test_entries_stay_short(self):
+        self.assertEqual(validate(entry(rule="x" * 201)), ["'rule' is 201 characters; keep it to 200"])
+        self.assertEqual(validate(entry(paths=["p%d" % n for n in range(13)])), ["'paths' has 13 items; keep it to 12"])
+
+    def test_id_and_status(self):
+        self.assertTrue(validate(entry(id="Has Spaces")))
+        self.assertEqual(validate(entry(status="paused")), ["status must be one of: active, superseded, retired"])
+
+    def test_applies_must_match_the_scope(self):
+        self.assertTrue(validate(entry(applies="everywhere", paths=["src/**"])))
+        self.assertTrue(validate(entry(applies="scoped")))
+
+
+class StoreTest(ProjectCase):
+    def test_save_then_load(self):
+        self.store.save(entry(id="b-rule", when="2026-12-02"))
+        self.store.save(entry(id="a-rule", when="2026-12-05"))
+        entries, unreadable = self.store.load()
+        self.assertEqual([item.id for item in entries], ["b-rule", "a-rule"])  # oldest first
+        self.assertEqual(unreadable, [])
+        self.assertEqual(self.files(), ["a-rule.md", "b-rule.md"])  # and no temporary file is left
+
+    def test_a_saved_file_is_readable_like_any_other(self):
+        path = self.store.save(entry())
+        mask = os.umask(0)
+        os.umask(mask)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o666 & ~mask)
+
+    def test_an_invalid_entry_is_not_written(self):
+        with self.assertRaises(ValueError):
+            self.store.save(entry(why=""))
+        self.assertEqual(self.files(), [])
+
+    def test_the_file_name_is_the_id(self):
+        self.write(".never-say-it-twice/entries/real-name.md", format_entry(entry(id="other-name")))
+        (loaded,), _ = self.store.load()
+        self.assertEqual(loaded.id, "real-name")
+        self.assertEqual(loaded.problems, ["its id line says 'other-name'"])
+
+    def test_what_is_not_an_entry_is_skipped_or_reported(self):
+        self.store.save(entry())
+        self.write(".never-say-it-twice/entries/README.md", "# About this folder\n")
+        self.write(".never-say-it-twice/entries/.hidden.md", "x")
+        self.write(".never-say-it-twice/entries/notes.txt", "x")
+        self.write(".never-say-it-twice/entries/broken.md", "no header here\n")
+        self.write(".never-say-it-twice/entries/empty.md", "---\nid: empty\n---\n")
+        entries, unreadable = self.store.load()
+        self.assertEqual([item.id for item in entries], ["use-pnpm"])
+        self.assertEqual(unreadable, [("broken.md", "does not start with a '---' line"), ("empty.md", "has no rule")])
+
+    def test_an_applies_line_that_contradicts_the_lists_is_reported(self):
+        text = format_entry(entry(paths=["src/**"])).replace("applies: scoped", "applies: everywhere")
+        self.write(".never-say-it-twice/entries/use-pnpm.md", text)
+        (loaded,), _ = self.store.load()
+        self.assertEqual(loaded.problems, ["'applies' says everywhere, but paths, commands or tasks are listed"])
+        self.assertTrue(loaded.scoped)  # the lists decide
+
+    def test_no_store_yet(self):
+        self.assertEqual(self.store.load(), ([], []))
+        self.assertEqual(self.store.get("anything"), None)
+
+    def test_free_id(self):
+        self.assertEqual(self.store.free_id("use-pnpm"), "use-pnpm")
+        self.store.save(entry())
+        self.assertEqual(self.store.free_id("use-pnpm"), "use-pnpm-2")
+        self.store.save(entry(id="use-pnpm-2"))
+        self.assertEqual(self.store.free_id("use-pnpm"), "use-pnpm-3")
+
+
+class FindRootTest(ProjectCase):
+    def folder(self, *parts):
+        path = os.path.join(self.root, *parts)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def test_a_plain_folder_is_its_own_root(self):
+        self.assertEqual(find_root(self.folder("project")), self.folder("project"))
+
+    def test_a_subfolder_shares_the_store_of_its_repository(self):
+        self.folder("repo", ".git")
+        self.folder("repo", ".never-say-it-twice", "entries")
+        self.assertEqual(find_root(self.folder("repo", "packages", "api")), self.folder("repo"))
+
+    def test_without_a_store_above_the_start_folder_is_the_root(self):
+        self.folder("repo", ".git")
+        self.assertEqual(find_root(self.folder("repo", "packages", "api")), self.folder("repo", "packages", "api"))
+
+    def test_the_nearest_store_wins(self):
+        self.folder("repo", ".git")
+        self.folder("repo", ".never-say-it-twice", "entries")
+        self.folder("repo", "packages", "api", ".never-say-it-twice", "entries")
+        self.assertEqual(find_root(self.folder("repo", "packages", "api", "src")), self.folder("repo", "packages", "api"))
+
+    def test_a_store_above_the_repository_is_not_used(self):
+        self.folder(".never-say-it-twice", "entries")
+        self.folder("repo", ".git")
+        self.assertEqual(find_root(self.folder("repo", "src")), self.folder("repo", "src"))
+
+    def test_a_store_above_a_folder_that_is_no_repository_is_not_used(self):
+        self.folder(".never-say-it-twice", "entries")
+        self.assertEqual(find_root(self.folder("project")), self.folder("project"))
+
+
+class WordsTest(unittest.TestCase):
+    def test_clean_makes_one_line(self):
+        self.assertEqual(clean("  two\n lines\t and\u2028more  "), "two lines and more")
+
+    def test_slug(self):
+        self.assertEqual(slug("Run the tests with pnpm test, never npm test."), "run-tests-pnpm-test-never-npm")
+        self.assertEqual(slug("Use the café's API"), "use-cafes-api")
+        self.assertEqual(slug("Use bun, not pnpm or npm, in this repo."), "use-bun-not-pnpm-npm")  # no dangling "this"
+        self.assertEqual(slug("Leave src/legacy alone; do not edit it."), "leave-src-legacy-alone")
+        self.assertEqual(slug("Do not"), "do")
+        self.assertEqual(slug("Никогда"), "entry")
+        self.assertLessEqual(len(slug("supercalifragilistic " * 8)), 48)
+
+
+class StoreIsPlainTest(unittest.TestCase):
+    def test_store_takes_any_folder(self):
+        self.assertTrue(Store("/tmp/x").path("a").endswith(os.path.join(".never-say-it-twice", "entries", "a.md")))
+
+
+if __name__ == "__main__":
+    unittest.main()

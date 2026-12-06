@@ -1,0 +1,98 @@
+"""Checks on the plugin's own files: they must run on Python 3.8 and be wired up as documented."""
+import ast
+import json
+import os
+import re
+import unittest
+
+from helpers import LIB, SOLUTION
+
+BUILTIN_GENERICS = ("list", "dict", "set", "tuple", "frozenset", "type")
+NEWER_METHODS = ("removeprefix", "removesuffix")  # Python 3.9
+
+
+def python_files():
+    for folder, _folders, files in os.walk(LIB):
+        for name in files:
+            if name.endswith(".py"):
+                yield os.path.join(folder, name)
+
+
+class Python38Test(unittest.TestCase):
+    def test_the_code_parses_as_python_3_8(self):
+        for path in python_files():
+            with open(path, encoding="utf-8") as handle:
+                source = handle.read()
+            tree = ast.parse(source, filename=path, feature_version=(3, 8))
+            for node in ast.walk(tree):
+                where = "%s:%s" % (os.path.relpath(path, SOLUTION), getattr(node, "lineno", "?"))
+                if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                    self.assertNotIn(node.value.id, BUILTIN_GENERICS, where + ": use typing.List and friends")
+                if isinstance(node, ast.Attribute):
+                    self.assertNotIn(node.attr, NEWER_METHODS, where)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    notes = [arg.annotation for arg in node.args.args + node.args.kwonlyargs] + [node.returns]
+                    for note in notes:
+                        self.assertFalse(isinstance(note, ast.BinOp), where + ": use typing.Optional, not X | None")
+
+    def test_only_the_standard_library_is_imported(self):
+        allowed = {"argparse", "datetime", "json", "math", "os", "re", "shlex", "subprocess", "sys", "tempfile", "typing", "unicodedata", "nsit"}
+        for path in python_files():
+            with open(path, encoding="utf-8") as handle:
+                tree = ast.parse(handle.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [alias.name.split(".")[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    names = [] if node.level else [(node.module or "").split(".")[0]]
+                else:
+                    continue
+                for name in names:
+                    self.assertIn(name, allowed, "%s imports %s" % (os.path.relpath(path, SOLUTION), name))
+
+
+class WiringTest(unittest.TestCase):
+    def read(self, *parts):
+        with open(os.path.join(SOLUTION, *parts), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_the_session_start_hook_goes_through_the_wrapper(self):
+        hooks = json.loads(self.read("hooks", "hooks.json"))
+        (group,) = hooks["hooks"]["SessionStart"]
+        (handler,) = group["hooks"]
+        self.assertEqual(handler["type"], "command")  # SessionStart supports command hooks only
+        self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" session-start')
+        self.assertNotIn("matcher", group)  # every start: new, resumed, cleared, compacted
+
+    def test_the_skill_has_a_name_and_says_when_to_use_it(self):
+        text = self.read("skills", "remember", "SKILL.md")
+        self.assertTrue(text.startswith("---\nname: remember\ndescription: "))
+        header = text.split("---\n")[1]
+        description = re.search(r"^description: (.+)$", header, re.M).group(1)
+        self.assertLessEqual(len(description), 1536)  # more is cut off in Claude's skill list
+        self.assertLessEqual(text.count("\n"), 500)
+
+    def test_the_skill_and_the_index_name_the_same_things(self):
+        from nsit import session_start
+        from nsit.store import ENTRIES_DIR, STORE_DIR
+
+        manifest = json.loads(self.read(".claude-plugin", "plugin.json"))
+        self.assertEqual(session_start.SKILL, manifest["name"] + ":remember")
+        skill = self.read("skills", "remember", "SKILL.md")
+        self.assertIn(STORE_DIR + "/" + ENTRIES_DIR + "/", skill)
+        self.assertIn(session_start.SKILL, self.read("hooks", "run.sh"))
+        self.assertIn(session_start.SKILL, self.read("bin", "nsit"))
+
+    def test_the_by_hand_template_in_the_skill_is_a_valid_entry(self):
+        from nsit.store import parse_entry, validate
+
+        skill = self.read("skills", "remember", "SKILL.md")
+        template = re.search(r"```markdown\n(---\n.*?\n---\n)```", skill, re.S).group(1)
+        entry, problems = parse_entry(template)
+        self.assertEqual(problems, [])
+        self.assertEqual(validate(entry), [])
+        self.assertEqual(entry.status, "active")
+
+
+if __name__ == "__main__":
+    unittest.main()
