@@ -90,12 +90,17 @@ _CODE = re.compile(
 )
 MOST_TEXT = 20000
 
+HOW_TO_WORD = (
+    "Word the rule as the working way from the start, so that following it avoids the failure, not as a reaction to "
+    "it. Right: \"Run make setup before make test.\" Wrong: \"If make test fails, run make setup.\" When more than one "
+    "thing failed on the way, the rule is the whole working way from the start."
+)
 ASK = (
     "Project memory (never-say-it-twice): this command failed in a way that may say how this project really works "
-    "(the wrong tool, a missing step, the wrong folder, a setting). Once you know what works instead, record it, so that the "
+    "(the wrong tool, a missing step, the wrong folder, a setting). Once you know what works, record it, so that the "
     "next session does not start with the same failure: `nsit add --source failure --command '<the first words of the "
-    "command that failed>' --rule '<what to do from the start, so that it does not fail>' --why '<why it fails without "
-    "that>'`. If the code was at fault, or it was a one-off, record nothing."
+    "command that failed>' --rule '<what to do from the start>' --why '<why it fails without that>'`. " + HOW_TO_WORD + " "
+    "If the code was at fault, or it was a one-off, record nothing."
 )
 ASK_AT_THE_END = (
     "Asked once by the never-say-it-twice plugin, before this turn ends: %s failed in this turn, and nothing was recorded "
@@ -103,10 +108,10 @@ ASK_AT_THE_END = (
     "another step made it work.) If the failure showed how this project really works (the wrong tool, a missing step, "
     "the wrong folder, a setting) and you know what works, record it now with the `never-say-it-twice:remember` "
     "skill: `nsit add --source failure --command '<the first words of the command that failed>' --rule '<what to do "
-    "from the start, so that it does not fail>' --why '<why it fails without that>'`. If there is nothing to record "
-    "(the code was at fault, a one-off, or the memory already has it), that is a fine answer: record nothing. Either "
-    "way, end the turn by giving the person your answer once more as you gave it, with one line added only if you "
-    "recorded something; do not mention this question. You will not be asked again."
+    "from the start>' --why '<why it fails without that>'`. " + HOW_TO_WORD + " If there is nothing to record (the code "
+    "was at fault, a one-off, or the memory already has it), that is a fine answer: record nothing. Either way, end "
+    "the turn by giving the person your answer once more as you gave it, with one line added only if you recorded "
+    "something; do not mention this question. You will not be asked again."
 )
 
 

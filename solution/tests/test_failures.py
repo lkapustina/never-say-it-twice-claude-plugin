@@ -94,6 +94,8 @@ class AskTest(HookCase):
         note = self.failed("npm test", PNPM)
         self.assertEqual(note, failures.ASK)
         self.assertIn("nsit add --source failure --command", note)
+        self.assertIn('Right: "Run make setup before make test." Wrong: "If make test fails, run make setup."', note)
+        self.assertIn("When more than one thing failed on the way, the rule is the whole working way from the start.", note)
         self.assertIn("If the code was at fault, or it was a one-off, record nothing.", note)
         self.assertEqual(self.failed("npm test -- --watch=false", PNPM), "")  # the same program: asked already
         self.assertEqual(self.failed("yarn install", "error Use pnpm install"), failures.ASK)  # another one
@@ -161,7 +163,9 @@ class AskTest(HookCase):
         asked = self.stops()
         self.assertEqual(asked, failures.ASK_AT_THE_END % "`make`")
         self.assertIn("A command that worked later counts too when no file was edited in between", asked)
-        self.assertIn("--rule '<what to do from the start, so that it does not fail>'", asked)
+        self.assertIn("--rule '<what to do from the start>'", asked)
+        self.assertIn('Right: "Run make setup before make test." Wrong: "If make test fails, run make setup."', asked)
+        self.assertIn("When more than one thing failed on the way, the rule is the whole working way from the start.", asked)
         self.assertEqual(self.stops(), "")  # once
         # The same turn with the lesson recorded: nothing is asked.
         self.says("Run the tests again.")

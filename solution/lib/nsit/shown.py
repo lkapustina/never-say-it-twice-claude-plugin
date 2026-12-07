@@ -10,7 +10,8 @@ when a session starts.
                                      `held` (held back because the action breaks the entry),
                                      `fails` (a hash per program whose failure was asked about).
                                      `index` (the entries listed in this session's index: a
-                                     command an entry of that list applies to is not held back).
+                                     command an entry of that list applies to is not held back),
+                                     `spoken` (entries a message of the person named).
   <session>[...].last                the ones given most recently
   <session>[.<agent>].turn           notes about the turn in progress (Turn): its id from Claude
                                      Code, `grant:<entry id>`, `pass:<entry id>`, `wish:<entry id>`,

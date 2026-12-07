@@ -111,7 +111,7 @@ nsit add --source failure --command 'npm test' \
 ```
 
 - `--command`: the first words of the command that failed, and of the one that works if the lesson is about that one. The entry is then listed at the start of every session, and comes up again when such a command runs.
-- `--rule`: what to do from the start, so that following it avoids the failure. Not what to do once it has failed again. "Run make setup once before make test on a fresh checkout" keeps the next session from failing; "if make test says the database is missing, run make setup" lets it fail first.
+- `--rule`: what to do from the start, so that following it avoids the failure. Not what to do once it has failed again. Right: "Run make setup before make test." Wrong: "If make test fails, run make setup": that lets the next session fail first. When more than one thing failed on the way (`pytest` is not installed, then `make test` misses its database, then `make setup && make test` works), the rule is the whole working way from the start: "Run the tests with make setup, then make test; pytest is not installed here."
 - `--why`: what was tried and why it fails without that.
 - Record it when you know what works, not at the first error. A test that fails because of the code you are changing, a compile error, a typo in your own command: none of these says how the project works, so record nothing.
 
@@ -149,7 +149,7 @@ Only when the person's message asks for it:
 When the person's own message asks for an action that a rule without a block forbids ("run npm run seed anyway, I have a backup"), the call is held back once as a reminder and nothing is counted: send it again, and say in your answer that it went against the rule.
 - `nsit update`, `supersede` or `retire` on a blocked entry, when the person changes or ends the rule itself. `nsit update <id> --no-breaks` keeps the rule and stops watching for the action.
 
-In `--why`, say who asked. These commands go through only in a turn in which the person's message asks for them; in any other turn they are denied.
+In `--why`, say who asked. These commands go through only in a turn in which the person's message asks for them; in any other turn they are denied. The message counts when it names the rule or speaks of a block, when it answers your question about a call that was stopped, or when it gives a plain permission ("I allow it this once", "you may", "go ahead and …") and the rule has already come up in this session. A note next to the message tells you which entries it opens.
 
 ## When an entry has ended or gone stale
 

@@ -22,8 +22,11 @@ or when it has held one of Claude's calls back in this session:
 
   - an `nsit` command that lifts the block (`unblock`), lets the action through (`allow`), or
     changes or ends such an entry (`update`, `supersede`, `retire`) is denied, unless the
-    person's message of this turn asked for it. The UserPromptSubmit hook notes that
-    (user_prompt.py); the note ends with the turn. Turning a block on is never denied;
+    person's message of this turn asked for it: it names the entry or speaks of a block, it
+    answers what was stopped in the turn before, or it gives a plain permission ("I allow it
+    this once") for a rule that has already come up in this session. The UserPromptSubmit
+    hook notes that (user_prompt.py); the note ends with the turn. Turning a block on is
+    never denied;
   - the files of such entries, and the session files that hold that note, cannot be changed
     with Edit or Write, or by a command that plainly writes there.
 

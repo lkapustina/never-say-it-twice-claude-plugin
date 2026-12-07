@@ -78,6 +78,19 @@ _LEAVE = re.compile(
       | make\s+an\s+exception | lift\s+it | unblock\s+it
     )(?![A-Za-z])"""
 )
+# A plain permission: the person lets Claude do what a rule forbids, without saying which rule. "You can find
+# the config in ..." is none: "you can" tells where or how as often as it allows.
+_PERMIT = re.compile(
+    r"""(?ix)(?<![A-Za-z])(?:
+        (?:i|we)\s+(?:do\s+)?(?:allow|permit|approve|authori[sz]e|grant) | (?:allow|permit)(?:ed)?\s+(?:it|this|that)
+      | permission\s+granted | you\s+have\s+(?:my\s+|our\s+)?permission | you\s+are\s+allowed\s+to
+      | you\s+may(?!\s+(?:need|want|find|have|notice|see|wish|also|be|not|well|as\s+well)(?![A-Za-z]))
+      | (?:just\s+)?this\s+(?:once|one\s+time|time\s+only) | for\s+once
+      | go\s+ahead(?=\s+and(?![A-Za-z])|\s+with(?![A-Za-z])|\s*[,.!]|\s*$)
+      | make\s+an\s+exception
+      | (?:do|run|push|edit|change|install|commit|merge|deploy|delete)\s+(?:it|that|this)\s+(?:anyway|all\s+the\s+same|regardless)
+    )(?![A-Za-z])"""
+)
 _NO = re.compile(r"(?i)(?<![A-Za-z])(?:no|not|don['’]?t|never|stop|wait|cancel)(?![A-Za-z])|n['’]t(?![A-Za-z])")
 MOST_YES_CHARS = 200
 
@@ -95,13 +108,23 @@ def gives_leave(prompt: str) -> bool:
     return says_yes(prompt) or (len(prompt) <= MOST_YES_CHARS and _LEAVE.search(prompt) is not None and not _NO.search(prompt))
 
 
+def permits(prompt: str) -> bool:
+    """Whether one sentence of the message gives a plain permission ("I allow it", "you may", "this once", "go ahead and ...") and does not say no."""
+    from . import guard
+
+    return any(_PERMIT.search(sentence) and not guard._NOT.search(sentence) for sentence in guard._SENTENCE_END.split(prompt))
+
+
 def _new_turn(prompt: str, call: dict, env: dict, root: str) -> Optional[str]:
     """Begin the notes of this turn, and note what the person's message allows in it.
 
     - `wish:<id>`: the message asks for the very action that breaks an entry which is not blocked.
       Doing it in this turn is then no breach (guard.py reminds once and counts nothing).
-    - `grant:<id>`: the message asks to lift or allow, and means this entry: it names the entry in
-      some way, or speaks of a block, or answers what was stopped in the turn before.
+    - `grant:<id>`: the message asks to lift or allow, and means this entry. It names the entry in
+      some way, or speaks of a block; or it answers what was stopped in the turn before; or it
+      gives a plain permission and the entry has already come up in this session (it was given,
+      held back or denied, or an earlier message of the person named it): then the person means
+      the rule the session has been working with.
     """
     from . import guard  # here, not at the top: guard builds on session_start, as this module does
 
@@ -117,16 +140,23 @@ def _new_turn(prompt: str, call: dict, env: dict, root: str) -> Optional[str]:
         turn.add(["wish:" + entry_id for entry_id in wishes])
     reminded = Shown(env, call.get("session_id"), kind="held").ids()  # the entries that held a call back in this session
     in_the_way = [entry for entry in guarded if entry.blocked or entry.id in reminded]
+    spoken = Shown(env, call.get("session_id"), kind="spoken")  # the entries the person's messages of this session have named
+    named = [entry for entry in guarded if guard.speaks_of(entry, prompt)]
+    come_up = reminded | Shown(env, call.get("session_id")).ids() | spoken.ids()
+    if named:
+        spoken.add([entry.id for entry in named])
     if not in_the_way:
         return None
     stopped = set(note[len("denied:"):] for note in before if note.startswith("denied:"))
     meant = []  # type: List[Entry]
     if asks_to_lift(prompt):
-        meant = [entry for entry in in_the_way if guard.speaks_of(entry, prompt)]
+        meant = [entry for entry in in_the_way if entry in named]
         if not meant and guard.speaks_of_a_block(prompt):
             meant = list(in_the_way)
     if gives_leave(prompt):
         meant += [entry for entry in in_the_way if entry.id in stopped and entry not in meant]
+    if permits(prompt):  # no name needed for a rule this session has already had in front of it
+        meant += [entry for entry in in_the_way if (entry.id in come_up or entry.id in stopped) and entry not in meant]
     if not meant or not turn.add(["grant:" + entry.id for entry in meant]):
         return None
     known = secretscan.project_secrets(root, env)

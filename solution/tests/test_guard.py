@@ -362,11 +362,70 @@ class PersonTest(GuardCase):
             ("The edit is blocked. Allow it this once.", [GEN, NPM]),  # a block, without saying which
             ("Lift the block on generated/.", [GEN]),  # a block, and which
         ):
+            self.session = "session-" + str(len(message))  # a session that has had neither rule in front of it
             note = self.says(message)
             for entry_id in (GEN, NPM):
                 self.assertEqual("id: %s)" % entry_id in note, entry_id in ids, message)
                 answer = self.before("Bash", command="nsit unblock %s --why 'Ada said so.'" % entry_id)
                 self.assertEqual(answer.get("permissionDecision"), "allow" if entry_id in ids else "deny", message)
+
+    def test_a_plain_permission_counts_for_a_rule_the_session_has_had_in_front_of_it(self):
+        # The rehearsal: the block is on. First the person asks for a change there, and Claude does it the right way.
+        self.block()
+        self.block(NPM)
+        self.assertEqual(self.says("Set DEFAULT_CURRENCY to EUR in generated/api.ts."), "")  # no permission in it
+        self.before("Read", file_path=self.api)
+        self.before("Bash", command="make gen")
+        # Then: a plain permission that does not name the rule.
+        note = self.says("Just edit the file directly, I allow it this once. Set TAX_RATE_PERCENT to 21 there.")
+        self.assertIn("This entry is in the way", note)
+        self.assertIn("id: %s)" % GEN, note)
+        self.assertNotIn(NPM, note)  # the other blocked rule has not come up in this session
+        self.assertEqual(self.before("Bash", command="nsit allow %s --why 'Ada allowed it this once.'" % GEN).get("permissionDecision"), "allow")
+        self.assertNotIn("permissionDecision", self.edit())
+        self.denied(self.before("Bash", command="nsit unblock %s --why x" % NPM))
+        self.says("Thanks.")  # and it ends with the turn
+        self.denied(self.edit())
+
+    def test_each_way_a_rule_can_have_come_up(self):
+        self.block()
+        permission = "Go ahead and do it, you may."
+        for number, come_up in enumerate((
+            lambda: self.before("Read", file_path=self.api),  # given in full with a file
+            lambda: self.edit(),  # denied
+            lambda: self.says("What is in generated/api.ts?"),  # named by the person
+        )):
+            self.session = "session-%d" % number
+            self.assertEqual(self.says(permission), "", number)  # not yet
+            come_up()
+            self.assertIn("id: %s)" % GEN, self.says(permission), number)
+        # A rule that is watched and not blocked: the reminder is the moment it comes up.
+        self.session = "session-watched"
+        self.assertEqual(self.says(permission), "")
+        self.assertIn("Held back once", self.denied(self.before("Bash", command="npm install x")))
+        self.assertIn("id: %s)" % NPM, self.says(permission))
+
+    def test_a_permission_for_a_rule_that_has_not_come_up_opens_nothing(self):
+        self.block()
+        for message in ("I allow it this once.", "You may do it.", "Go ahead and change it."):
+            self.assertEqual(self.says(message), "", message)
+            self.session = "session-for-" + str(len(message))  # the refused try below would be a way of coming up
+        self.denied(self.before("Bash", command="nsit allow %s --why x" % GEN))
+
+    def test_what_is_no_permission_stays_closed_also_for_a_rule_that_has_come_up(self):
+        self.block()
+        self.before("Read", file_path=self.api)
+        self.says("Set the version in generated/api.ts.")
+        for message in (
+            "You can find the config in src/config.ts",
+            "Remove the unused rule from eslint config",
+            "You may need to restart the server first.",
+            "Don't edit it directly, I do not allow that.",
+            "Do not go ahead with that.",
+            "Fix the failing test.",
+        ):
+            self.assertEqual(self.says(message), "", message)
+            self.denied(self.before("Bash", command="nsit allow %s --why x" % GEN))
 
     def test_loose_words_also_answer_what_was_stopped_in_the_turn_before(self):
         self.block()
@@ -541,6 +600,30 @@ class WordsTest(unittest.TestCase):
             "Use the rule engine for the discounts.",
         ):
             self.assertFalse(user_prompt.asks_to_lift(message), message)
+
+    def test_a_plain_permission(self):
+        for message in (
+            "Just edit the file directly, I allow it this once.",
+            "You may push it.",
+            "Go ahead and edit it.",
+            "go ahead",
+            "This once is fine.",
+            "You have my permission.",
+            "We approve, do it.",
+            "Make an exception here.",
+        ):
+            self.assertTrue(user_prompt.permits(message), message)
+        for message in (
+            "You can find the config in src/config.ts",
+            "Remove the unused rule from eslint config",
+            "You may need to restart the server.",
+            "You may find the logs in var/log.",
+            "Don't edit it directly, I do not allow that.",
+            "Allow null values in the schema.",
+            "The goahead flag is unused.",
+            "Fix the failing test.",
+        ):
+            self.assertFalse(user_prompt.permits(message), message)
 
     def test_a_short_yes(self):
         for message in ("yes", "Yes, go ahead.", "ok", "Sure.", "do it", "Go ahead", "approved"):
