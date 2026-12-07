@@ -11,8 +11,8 @@ when a session starts.
                                      `fails` (a hash per program whose failure was asked about).
   <session>[...].last                the ones given most recently
   <session>[.<agent>].turn           notes about the turn in progress (Turn): its id from Claude
-                                     Code, `grant:<entry id>`, `pass:<entry id>`, `denied:<entry
-                                     id>`, `broke:<entry id>:<id of the tool call>`,
+                                     Code, `grant:<entry id>`, `pass:<entry id>`, `wish:<entry id>`,
+                                     `denied:<entry id>`, `broke:<entry id>:<id of the tool call>`,
                                      `fail:<hash>[:<program name>]`, `ok:<hash>`, `rec`, `asked`
 
 Nothing of what was said, of a command line or of a command's output is ever written here:

@@ -15,7 +15,7 @@ import datetime
 import re
 from typing import List, Optional
 
-from . import hookio, nudge, recall, secretscan, until
+from . import hookio, instructions, nudge, recall, secretscan, until
 from .session_start import line
 from .shown import Shown, Turn
 from .store import Entry, Store
@@ -34,6 +34,12 @@ HAPPENED = (
 )
 
 
+STILL_SAID = (
+    "Lines of the project's instruction files on the subject of what ended:\n%s\n"
+    "One that still says what the ended entry said is outdated: remove or replace it with the Edit tool, and tell the "
+    "person in one line. One about something else: leave it."
+)
+MOST_LINES = 5
 GRANT = (
     "Project memory (never-say-it-twice): this message may ask to lift a block, to allow a blocked action, or to change "
     "or end a rule that is in the way. %s (its block is on, or it held a call back in this session):\n%s\n"
@@ -43,7 +49,8 @@ GRANT = (
     "only. Do no more than the message asks: \"lift the block\" is `nsit unblock`, not the end of the rule. If the "
     "message is about something else, leave the entries as they are."
 )
-# The message speaks of a block or of allowing something: every blocked entry may be meant.
+# The message speaks of lifting, allowing or changing a rule. That alone opens nothing: _new_turn() also wants the
+# message to name the entry, to speak of a block, or to answer what was stopped in the turn before.
 _LIFT = re.compile(
     r"""(?ix)(?<![A-Za-z])(?:
         unblock(?:ed|ing)?
@@ -51,7 +58,7 @@ _LIFT = re.compile(
         (?:[a-z-]+\s+)?(?:block|ban|blocking|restriction|rule|guard|entry)
       | (?:block|ban|restriction|rule|entry)\s+(?:can\s+go|(?:is|are)\s+(?:lifted|off|over|gone|obsolete|outdated|wrong|no\s+longer)
           |no\s+longer\s+(?:applies|holds)|does(?:n['’]?t|\s+not)\s+(?:apply|hold))
-      | (?:i|we)\s+(?:allow|permit|approve|authori[sz]e|grant) | allow(?:ed)?\s+(?:it|this|that|the|yourself|you|to) | permission\s+(?:granted|to)
+      | (?:i|we)\s+(?:allow|permit|approve|authori[sz]e|grant) | (?:allow|permit)(?:ed|s)? | permission\s+(?:granted|to)
       | you\s+(?:may|can|are\s+allowed\s+to|have\s+(?:my\s+)?permission) | (?:it(?:['’]s|\s+is)|that(?:['’]s|\s+is))\s+(?:fine|ok|okay|allowed)\s+(?:to|this|now|for)
       | (?:make|as|grant|is)\s+an?\s+exception | exception\s+(?:for|to|from)\s+(?:the|this|that)\s+(?:rule|block|ban) | override\s+(?:the|this|that|it)
       | (?:just\s+)?this\s+(?:once|one\s+time|time\s+only) | for\s+once
@@ -62,6 +69,14 @@ _LIFT = re.compile(
 # A short yes: it answers what Claude asked after a block stopped it in the turn before.
 _YES = re.compile(
     r"(?i)^\W*(?:yes|yep|yeah|yup|y|ok|okay|sure|fine|go\s+ahead|go\s+for\s+it|do\s+it|do\s+that|please\s+do|proceed|allowed|approved|granted|confirmed|agreed|i\s+agree|i\s+confirm)(?![A-Za-z])"
+)
+# A short answer that gives leave, without a yes in front: "I allow it, the generator is down."
+_LEAVE = re.compile(
+    r"""(?ix)(?<![A-Za-z])(?:
+        (?:i|we)\s+(?:allow|permit|approve|authori[sz]e|grant) | (?:allow|permit)(?:ed)?\s+(?:it|this|that) | permission\s+granted
+      | (?:do|run|push|edit|change|install|commit|merge|deploy|delete)\s+(?:it|that|this)\s+(?:anyway|all\s+the\s+same|regardless)
+      | make\s+an\s+exception | lift\s+it | unblock\s+it
+    )(?![A-Za-z])"""
 )
 _NO = re.compile(r"(?i)(?<![A-Za-z])(?:no|not|don['’]?t|never|stop|wait|cancel)(?![A-Za-z])|n['’]t(?![A-Za-z])")
 MOST_YES_CHARS = 200
@@ -75,23 +90,43 @@ def says_yes(prompt: str) -> bool:
     return len(prompt) <= MOST_YES_CHARS and _YES.match(prompt) is not None and not _NO.search(prompt)
 
 
+def gives_leave(prompt: str) -> bool:
+    """A yes, or a short answer that allows: what the person says after Claude asked about a call that was stopped."""
+    return says_yes(prompt) or (len(prompt) <= MOST_YES_CHARS and _LEAVE.search(prompt) is not None and not _NO.search(prompt))
+
+
 def _new_turn(prompt: str, call: dict, env: dict, root: str) -> Optional[str]:
-    """Begin the notes of this turn. When the message asks for it, note which blocked entries may be lifted or allowed."""
+    """Begin the notes of this turn, and note what the person's message allows in it.
+
+    - `wish:<id>`: the message asks for the very action that breaks an entry which is not blocked.
+      Doing it in this turn is then no breach (guard.py reminds once and counts nothing).
+    - `grant:<id>`: the message asks to lift or allow, and means this entry: it names the entry in
+      some way, or speaks of a block, or answers what was stopped in the turn before.
+    """
+    from . import guard  # here, not at the top: guard builds on session_start, as this module does
+
     turn = Turn(env, call.get("session_id"), call.get("prompt_id"))
     before = turn.before()
     if not turn.start():
         return None
-    reminded = Shown(env, call.get("session_id"), kind="held").ids()  # the entries that held a call back in this session
-    blocked = [entry for entry in Store(root).load()[0] if entry.status == "active" and entry.guarded and (entry.blocked or entry.id in reminded)]
-    if not blocked:
+    guarded = [entry for entry in Store(root).load()[0] if entry.status == "active" and entry.guarded]
+    if not guarded:
         return None
+    wishes = [entry.id for entry in guarded if entry.block == "" and guard.asks_for_action(entry, prompt)]
+    if wishes:
+        turn.add(["wish:" + entry_id for entry_id in wishes])
+    reminded = Shown(env, call.get("session_id"), kind="held").ids()  # the entries that held a call back in this session
+    in_the_way = [entry for entry in guarded if entry.blocked or entry.id in reminded]
+    if not in_the_way:
+        return None
+    stopped = set(note[len("denied:"):] for note in before if note.startswith("denied:"))
+    meant = []  # type: List[Entry]
     if asks_to_lift(prompt):
-        meant = blocked
-    elif says_yes(prompt):
-        stopped = set(note[len("denied:"):] for note in before if note.startswith("denied:"))
-        meant = [entry for entry in blocked if entry.id in stopped]
-    else:
-        meant = []
+        meant = [entry for entry in in_the_way if guard.speaks_of(entry, prompt)]
+        if not meant and guard.speaks_of_a_block(prompt):
+            meant = list(in_the_way)
+    if gives_leave(prompt):
+        meant += [entry for entry in in_the_way if entry.id in stopped and entry not in meant]
     if not meant or not turn.add(["grant:" + entry.id for entry in meant]):
         return None
     known = secretscan.project_secrets(root, env)
@@ -105,7 +140,20 @@ def _ended(root: str, env: dict, today: str) -> Optional[str]:
     done = [item for item in until.end_reached(store, entries, env, today) if not item.problem]
     if not done:
         return None
-    return ENDED % "\n".join('- "%s" Ended because %s. (id: %s)' % (item.entry.rule, item.reason, item.entry.id) for item in done)
+    text = ENDED % "\n".join('- "%s" Ended because %s. (id: %s)' % (item.entry.rule, item.reason, item.entry.id) for item in done)
+    try:  # a line of CLAUDE.md that still says what just ended is outdated now
+        files = instructions.Files(root)
+        lines = []  # type: List[str]
+        for item in done:
+            for found in instructions.for_entry(files, item.entry):
+                shown = "  %s: %s" % (found.line.place, found.line.quoted(160))
+                if shown not in lines:
+                    lines.append(shown)
+        if lines:
+            text += "\n" + STILL_SAID % "\n".join(lines[:MOST_LINES])
+    except Exception:
+        pass
+    return text
 
 
 def _happened(prompt: str, call: dict, env: dict, root: str) -> Optional[str]:

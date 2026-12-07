@@ -155,9 +155,14 @@ class PathWordsTest(ProjectCase):
 
 class ChangedTest(ProjectCase):
     def changed(self, line):
+        """What the line changes, as paths from the project's top (or as they are, when outside it)."""
         redirected = []
         commands = scope.commands_in(line, written=redirected)
-        return scope.changed_by(commands, redirected, self.root)
+        found = []
+        for path, below_too in scope.changed_by(commands, redirected, self.root):
+            inside = os.path.relpath(path, self.root)
+            found.append((path if inside.startswith("..") else inside + ("/" if path.endswith("/") else ""), below_too))
+        return found
 
     def test_where_output_is_redirected_to(self):
         self.assertEqual(self.changed("echo hi > out.txt 2>&1"), [("out.txt", False)])
@@ -171,7 +176,7 @@ class ChangedTest(ProjectCase):
         self.write("src/a.txt", "x")
         self.assertEqual(self.changed("rm -rf generated build"), [("generated", True), ("build", True)])
         self.assertEqual(self.changed("mv a b"), [("a", True), ("b", True)])
-        self.assertEqual(self.changed("cp x y generated/"), [("generated/", False)])
+        self.assertEqual(self.changed("cp x y generated/"), [("generated", False)])
         self.assertEqual(self.changed("cp -t generated x y"), [("generated", False)])
         self.assertEqual(self.changed("echo x | tee -a generated/a.ts"), [("generated/a.ts", False)])
         self.assertEqual(self.changed("touch generated/new.ts && mkdir -p generated/deep"), [("generated/new.ts", False), ("generated/deep", False)])
@@ -181,6 +186,22 @@ class ChangedTest(ProjectCase):
         self.assertEqual(self.changed("find generated -name '*.ts' -delete"), [("generated", True)])
         self.assertEqual(self.changed("git checkout -- generated/a.ts"), [("generated/a.ts", True)])
         self.assertEqual(self.changed("git rm -r generated"), [("generated", True)])
+
+    def test_a_change_of_folder_inside_the_line_is_followed(self):
+        for line, expected in (
+            ("cd generated && rm a.ts", [("generated/a.ts", True)]),
+            ("cd generated; echo x > a.ts; cd ..; rm b.ts", [("generated/a.ts", False), ("b.ts", True)]),
+            ("cd generated && cat > a.ts <<EOF\nx\nEOF", [("generated/a.ts", False)]),
+            ("pushd generated && rm a.ts && popd && rm b.ts", [("generated/a.ts", True), ("b.ts", True)]),
+            ("cd src && cd - && rm x", [("x", True)]),
+            ("sh -c 'cd generated && rm a.ts'", [("generated/a.ts", True)]),
+            ("(cd generated && rm a.ts)", [("generated/a.ts", True)]),
+            ("git -C generated rm a.ts", [("generated/a.ts", True)]),
+            ("cd src/deep && rm ../../generated/a.ts", [("generated/a.ts", True)]),
+            ("cd /somewhere/else && rm -rf scratch", [("/somewhere/else/scratch", True)]),
+            ("cd generated && ls", []),
+        ):
+            self.assertEqual(self.changed(line), expected, line)
 
     def test_commands_that_only_read_change_nothing(self):
         for line in ("cat generated/a.ts", "ls generated", "grep -r x generated", "cp generated/a.ts", "git status", "git checkout", "find generated -name x", "node build.js generated"):

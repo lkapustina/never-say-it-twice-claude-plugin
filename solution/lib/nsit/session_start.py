@@ -8,7 +8,7 @@ import os
 import shlex
 from typing import List, Optional, Sequence, Tuple
 
-from . import hookio, secretscan, shown, stale, until
+from . import hookio, instructions, secretscan, shown, stale, until
 from .store import ENTRIES_DIR, STORE_DIR, Entry, Store
 
 BUDGET = 9000
@@ -40,11 +40,31 @@ STALE = (
     "or end it with `nsit retire <id> --why '...'` if the rule has no place any more. Tell the person which you did."
 )
 CLAUDE_MD_GONE = (
-    "- `%s` names paths that are no longer there: %s. Propose an edit of that file to the person, and make it only "
-    "when they agree; the plugin never changes it."
+    "- `%s` names paths that are no longer there: %s. Put them right in that file with the Edit tool (the new place, "
+    "or remove the line if it has no place any more) and tell the person in one line; the plugin never changes that file."
+)
+SHORT_SCOPED = (
+    "To keep this list short, the scoped entries are given in few words here: each comes in full, with its reason, "
+    "the first time you touch what it is about, and `nsit show <id>` prints one."
+)
+SHORT_ALL = (
+    "To keep this list short, the entries are given in few words here: the rule, where it applies and its id. "
+    "`nsit show <id>` prints one in full, with the reason and who decided."
+)
+LEFT_OUT = (
+    "%d more %s not listed here, %d of them for everywhere: there are more entries than fit. `nsit list` shows all. "
+    "A scoped entry is still given to you in full the first time you touch what it is about. Tell the person that the "
+    "memory has grown large; `nsit tidy` shows what can go."
+)
+UNTIDY = (
+    "- The instructions are in two places, this memory and the project's instruction files, and must not say one thing "
+    "twice or two different things. These lines were found by their words. Read each, then remove or shorten the line in "
+    "the file with the Edit tool, or change the entry with `nsit`; leave what is about something else. Tell the person "
+    "in one line per change."
 )
 MOST_NOTES = 6  # of each kind; the rest are counted
 MOST_STALE = 10
+MOST_UNTIDY = 5
 KEEPING = (
     "## Keeping the memory\n"
     "When the person decides or agrees something, states a rule or a habit, sets a temporary restriction, or corrects "
@@ -53,7 +73,9 @@ KEEPING = (
     "even when it says \"always\" or \"never\". When a command failed because of how this project works and you "
     "found what works, record that too. When the person says a rule was broken again, turn that rule's block on. "
     "When an entry stops being true, change or end it with the same skill; an entry marked BLOCKED is changed only "
-    "when the person asks for it. Entries live only in the store: do not copy them into CLAUDE.md."
+    "when the person asks for it. Entries live only in the store: do not copy them into CLAUDE.md. When `nsit` shows "
+    "you lines of CLAUDE.md on the subject of an entry, do what it says about them: the project must not say one "
+    "thing twice, or two different things."
 )
 
 
@@ -83,8 +105,27 @@ def line(entry: Entry) -> str:
     return text + " (%s, %s; id: %s)" % (entry.who, entry.when, entry.id)
 
 
+def short(entry: Entry) -> str:
+    """One entry in few words, for when the index has to save room: the rule, where it applies, its end, its id."""
+    text = "- "
+    if entry.scoped:
+        text += "[%s] " % entry.scope_text()
+    text += _sentence(entry.rule)
+    if entry.until:
+        text += " Until: %s" % _sentence(entry.until)
+    if entry.blocked:
+        text += " BLOCKED: %s is denied by the plugin." % entry.breaks_text()
+    return text + " (id: %s)" % entry.id
+
+
 def _counted(lines: List[str], most: int = MOST_NOTES) -> List[str]:
     return lines[:most] + (["- And %d more of the same kind." % (len(lines) - most)] if len(lines) > most else [])
+
+
+def _first(entries: Sequence[Entry]) -> List[Entry]:
+    """Blocked entries first, then the newest."""
+    newest = sorted(entries, key=lambda entry: (entry.when, entry.id), reverse=True)
+    return [entry for entry in newest if entry.blocked] + [entry for entry in newest if not entry.blocked]
 
 
 def render(
@@ -95,8 +136,15 @@ def render(
     ended: Sequence[until.Ended] = (),
     outdated: Sequence[Tuple[Entry, List[stale.Finding]]] = (),
     gone: Sequence[Tuple[str, stale.Finding]] = (),
+    untidy: Sequence[str] = (),
 ) -> str:
-    """The text Claude gets: active entries, newest first, everywhere-rules before scoped ones."""
+    """The text Claude gets: the active entries, rules for everywhere before scoped ones, blocked and newest first.
+
+    It has to stay under Claude Code's cap for a hook's output. When the entries do not fit in full,
+    room is saved in steps: scoped entries in short form (each is given in full when it comes
+    up), then all entries in short form, and only then are entries left out and counted, scoped
+    ones first.
+    """
     notes = []
     for entry_id, kinds in withheld:
         notes.append(
@@ -117,6 +165,9 @@ def render(
         paths = [finding.text() for source, finding in gone if source == name]
         listed = ", ".join(paths[:8]) + (" and %d more" % (len(paths) - 8) if len(paths) > 8 else "")
         notes.append(CLAUDE_MD_GONE % (name, listed))
+    if untidy:
+        more = ["  - and %d more: `nsit tidy` lists them all" % (len(untidy) - MOST_UNTIDY)] if len(untidy) > MOST_UNTIDY else []
+        notes.append("\n".join([UNTIDY] + ["  - " + text for text in untidy[:MOST_UNTIDY]] + more))
     done = _counted(
         ['- "%s" Ended because %s. (%s, %s; id: %s)' % (item.entry.rule, item.reason, item.entry.who, item.entry.when, item.entry.id) for item in ended if not item.problem]
     )
@@ -125,27 +176,44 @@ def render(
     if not entries:
         return HEADER + "\n\n" + EMPTY + tail
     marked = set(entry.id for entry, _findings in outdated)
-
-    newest_first = sorted(entries, key=lambda entry: (entry.when, entry.id), reverse=True)
-    everywhere = [entry for entry in newest_first if not entry.scoped]
-    scoped = [entry for entry in newest_first if entry.scoped]
+    everywhere = _first([entry for entry in entries if not entry.scoped])
+    scoped = _first([entry for entry in entries if entry.scoped])
     head = HEADER + "\n\n" + INTRO % (len(entries), "entry" if len(entries) == 1 else "entries")
-    left_out = "\n\n%d more not shown here: run `nsit list`."
-    room = budget - len(head) - len(tail) - len(left_out) - 8
-    body = ""
-    shown = 0
-    for title, group in (("## Everywhere", everywhere), ("## Only where stated\n" + SCOPED, scoped)):
-        section = ""
-        for entry in group:
-            text = "\n" + line(entry) + (STALE_MARK if entry.id in marked else "")
-            if len(body) + len(section) + len(text) + len(title) + 2 > room:
+    room = budget - len(head) - len(tail)
+
+    def text_of(entry: Entry, form) -> str:
+        return "\n" + form(entry) + (STALE_MARK if entry.id in marked else "")
+
+    def build(first_form, second_form, most: int) -> Tuple[str, int, int]:
+        """The two sections in these forms, as far as `most` characters go. Returns (text, entries for everywhere shown, scoped shown)."""
+        body, counts = "", []
+        for title, group, form in (("## Everywhere", everywhere, first_form), ("## Only where stated\n" + SCOPED, scoped, second_form)):
+            section, count = "", 0
+            for entry in group:
+                text = text_of(entry, form)
+                if len(body) + len(section) + len(text) + len(title) + 2 > most:
+                    break
+                section += text
+                count += 1
+            if section:
+                body += "\n\n" + title + section
+            counts.append(count)
+        return body, counts[0], counts[1]
+
+    body, shown_everywhere, shown_scoped = build(line, line, room)
+    saved = ""
+    if shown_everywhere + shown_scoped < len(entries):
+        for first_form, second_form, said in ((line, short, SHORT_SCOPED), (short, short, SHORT_ALL)):
+            saved = "\n\n" + said
+            body, shown_everywhere, shown_scoped = build(first_form, second_form, room - len(saved) - len(LEFT_OUT) - 12)
+            if shown_everywhere + shown_scoped == len(entries):
                 break
-            section += text
-            shown += 1
-        if section:
-            body += "\n\n" + title + section
-    missing = len(entries) - shown
-    return head + body + (left_out % missing if missing else "") + tail
+    missing = len(entries) - shown_everywhere - shown_scoped
+    left = ""
+    if missing:
+        unlisted = len(everywhere) - shown_everywhere
+        left = "\n\n" + LEFT_OUT % (missing, "entry is" if missing == 1 else "entries are", unlisted)
+    return head + saved + body + left + tail
 
 
 def _pass_on_root(env: dict, root: str) -> None:
@@ -210,7 +278,24 @@ def run(stdin_text: str, env: dict, out, today: Optional[str] = None) -> int:
         outdated, gone = stale.look(listed, root, env)
     except Exception:
         pass
-    out.write(render(listed, unreadable, withheld, ended=ended, outdated=outdated, gone=gone) + "\n")
+    untidy = []  # type: List[str]
+    try:  # lines of CLAUDE.md and the like that repeat or contradict the memory
+        from . import tidy
+
+        day = today or datetime.date.today().isoformat()
+        clean = [entry for entry in entries if entry.status != "active" and not secretscan.scan_all(entry.texts(), known)]
+        files = instructions.Files(root)
+        for item in ended:  # what the plugin ended just now: any line on its subject may still say it
+            if not item.problem:
+                untidy += [
+                    "`%s` is on the subject of entry `%s`, which ended just now: \"%s\"" % (found.line.place, item.entry.id, found.line.quoted())
+                    for found in instructions.for_entry(files, item.entry)
+                ]
+        spoken = set(text.split("`")[1] for text in untidy)
+        untidy += [note.text for note in tidy.look(files, listed + clean, day) if note.kind != "alike" and note.text.split("`")[1] not in spoken]
+    except Exception:
+        pass
+    out.write(render(listed, unreadable, withheld, ended=ended, outdated=outdated, gone=gone, untidy=untidy) + "\n")
     _pass_on_root(env, root)
     _start_again(given, env)
     return 0

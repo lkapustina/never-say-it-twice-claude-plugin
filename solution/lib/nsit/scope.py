@@ -164,13 +164,14 @@ def _without_here_document(line: str, index: int) -> Tuple[str, int]:
     return line[:first], place  # never closed: all that follows is its text
 
 
-def commands_in(line: str, depth: int = 0, written: Optional[List[str]] = None) -> List[List[str]]:
+def commands_in(line: str, depth: int = 0, written: Optional[List[Tuple[int, str]]] = None, first: int = 0) -> List[List[str]]:
     """Every simple command of a shell line, each as its list of words.
 
     A forgiving reading, made for matching and not for running: quotes are honoured, and
     `&&`, `||`, `;`, `|`, `&`, new lines, brackets, backticks and `$(` each start a new command.
     The text of a here-document is not read as commands. A word that output is redirected to
-    (`> file`) is no word of the command: it is added to `written` when that list is given.
+    (`> file`) is no word of the command: it is added to `written` when that list is given,
+    together with the place of its command in the list that is returned.
     """
     commands = []  # type: List[List[str]]
     words = []  # type: List[str]
@@ -181,7 +182,7 @@ def commands_in(line: str, depth: int = 0, written: Optional[List[str]] = None) 
     def close_word() -> None:
         if target[0]:
             if written is not None:
-                written.append(word or "")
+                written.append((first + len(commands), word or ""))
             target[0] = False
         else:
             words.append(word or "")
@@ -196,10 +197,10 @@ def commands_in(line: str, depth: int = 0, written: Optional[List[str]] = None) 
         if depth < 2 and name in _SHELLS:  # sh -c 'npm test'
             for place in range(1, len(found) - 1):
                 if _SHELL_C.match(found[place]):
-                    commands.extend(commands_in(found[place + 1], depth + 1, written))
+                    commands.extend(commands_in(found[place + 1], depth + 1, written, first + len(commands)))
                     break
         elif depth < 2 and name == "eval":
-            commands.extend(commands_in(" ".join(found[1:]), depth + 1, written))
+            commands.extend(commands_in(" ".join(found[1:]), depth + 1, written, first + len(commands)))
 
     while index < end:
         char = line[index]
@@ -286,36 +287,63 @@ _CHANGES_IN_PLACE = frozenset("sed gsed perl ruby".split())
 _GIT_CHANGES = frozenset("rm mv checkout restore clean stash apply reset".split())
 
 
-def changed_by(commands: Sequence[Sequence[str]], redirected: Sequence[str], cwd: str) -> List[Tuple[str, bool]]:
-    """The words of a command line that plainly name what it writes, removes or moves.
+def changed_by(commands: Sequence[Sequence[str]], redirected: Sequence[Tuple[int, str]], cwd: str) -> List[Tuple[str, bool]]:
+    """What a command line plainly writes, removes or moves, as paths (joined to the folder each command runs in).
 
     Each comes with whether all that lies below it goes too (rm, mv, git checkout of a folder).
     Plainly means: where output is redirected to, and the files that programs made for changing
-    files are pointed at (rm, mv, cp, tee, touch, sed -i, git rm and the like). What a script or
-    another program writes cannot be seen from the command line.
+    files are pointed at (rm, mv, cp, tee, touch, sed -i, git rm and the like). A `cd`, `pushd`
+    or `popd` earlier in the line, and `git -C`, are followed. What a script or another program
+    writes cannot be seen from the command line.
     """
-    found = [(word, False) for word in redirected if word]
-    for words in commands:
+    found = []  # type: List[Tuple[str, bool]]
+    where, before, stack = cwd, cwd, []  # type: str, str, List[str]
+
+    def at(base: str, word: str) -> str:
+        return os.path.normpath(os.path.join(base, os.path.expanduser(word) if word.startswith("~") else word))
+
+    for index, words in enumerate(commands):
         name = os.path.basename(words[0])
         named = [word for word in words[1:] if word and not word.startswith("-")]
+        if name in ("cd", "pushd"):
+            if name == "pushd":
+                stack.append(where)
+            if words[1:2] == ["-"]:
+                where, before = before, where
+            else:
+                where, before = at(where, named[0] if named else "~"), where
+            continue
+        if name == "popd":
+            where, before = (stack.pop() if stack else where), where
+            continue
+        base = where
+        if name == "git":
+            rest = list(words[1:])
+            while len(rest) > 1 and rest[0] == "-C":  # git -C folder ...: as if started there
+                base, rest = at(base, rest[1]), rest[2:]
+            named = [word for word in rest if word and not word.startswith("-")]
+        changed = []  # type: List[Tuple[str, bool]]
         if name in _TAKES_AWAY:
-            found += [(word, True) for word in named]
+            changed = [(word, True) for word in named]
         elif name in _CHANGES:
-            found += [(word, False) for word in named]
+            changed = [(word, False) for word in named]
         elif name in _CHANGES_LAST:
             into = [word.split("=", 1)[1] for word in words[1:] if word.startswith("--target-directory=")]
             into += [words[place + 1] for place in range(1, len(words) - 1) if words[place] == "-t"]
-            found += [(word, False) for word in into or named[-1:]]
+            changed = [(word, False) for word in into or named[-1:]]
         elif name in _CHANGES_IN_PLACE:
             if any(re.match(r"^-[A-Za-z]*i", word) or word.startswith("--in-place") for word in words[1:]):
-                found += [(word, False) for word in named if os.path.lexists(os.path.join(cwd, os.path.expanduser(word)))]  # not the script
+                changed = [(word, False) for word in named if os.path.lexists(at(base, word))]  # not the script
         elif name == "dd":
-            found += [(word[3:], False) for word in words[1:] if word.startswith("of=")]
+            changed = [(word[3:], False) for word in words[1:] if word.startswith("of=")]
         elif name == "find":
             if any(word in ("-delete", "-exec", "-execdir", "-ok") for word in words[1:]):
-                found += [(word, True) for word in named[:1]]
+                changed = [(word, True) for word in named[:1]]
         elif name == "git" and len(named) > 1 and named[0] in _GIT_CHANGES:
-            found += [(word, True) for word in named[1:]]
+            changed = [(word, True) for word in named[1:]]
+        found += [(at(base, word), below_too) for word, below_too in changed if word]
+        found += [(at(where, word), False) for place, word in redirected if place == index and word]
+    found += [(at(where, word), False) for place, word in redirected if place >= len(commands) and word]
     return found
 
 

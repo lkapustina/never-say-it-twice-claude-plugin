@@ -14,7 +14,8 @@ PreToolUse hook looks whether the call is such an action:
                                 the reason and what to do instead. Reading stays allowed.
 
 A block the person lifted (`block: off`) is a reminder again, once per session; nothing is
-counted and it never turns itself on.
+counted and it never turns itself on. The same holds for one turn when the person's own message
+asks for the action ("run npm run seed anyway"): reminded once, nothing counted.
 
 Claude cannot get a rule out of its way by itself. An entry is "in its way" when its block is on,
 or when it has held one of Claude's calls back in this session:
@@ -35,7 +36,7 @@ import os
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import approve, scope, secretscan, shown
+from . import approve, dedupe, scope, secretscan, shown
 from .session_start import line
 from .shown import Shown, Turn
 from .store import Entry, Store
@@ -55,6 +56,13 @@ HELD_LIFTED = (
     "%s\n"
     "The person lifted this rule's block, so nothing is counted and nothing is blocked. If the person asked for this, "
     "send the call again and it goes through. If not, do what the rule says instead."
+)
+HELD_ASKED = (
+    "Held back once by the never-say-it-twice plugin, as a reminder: %s goes against a rule of this project.\n"
+    "%s\n"
+    "The person's message of this turn asks for this action, so nothing is counted and nothing is blocked. If their "
+    "message shows that they want it all the same, send the call again and it goes through, and say in your answer "
+    "that it went against this rule. If it does not, do what the rule says instead."
 )
 TOGETHER = (
     "Held back by the never-say-it-twice plugin together with a call you sent just before it: this one breaks the same "
@@ -98,6 +106,77 @@ OWN_FILES = (
 )
 
 
+# Words that say nothing about which rule a message means.
+_PLAIN = frozenset(
+    """
+    file code chang edit run test mak hand project folder add new rule main master push pull build install commit merg
+    branch config src lib app dir path nam lin work need want get set put keep let see find look fix updat delet remov
+    creat writ read check start stop open clos mov call show tell ask giv tak way thing tim day part cas kind lik good
+    right wrong now today plea thank block allow all any
+    """.split()
+)
+_NOT = re.compile(r"(?i)(?<![A-Za-z])(?:not|never|no|stop|without|nor)(?![A-Za-z])|n['’]t(?![A-Za-z])")
+_SENTENCE_END = re.compile(r"(?<=[.!?;])\s+|\n+")  # a dot inside `generated/api.ts` ends nothing
+_BLOCK_WORD = re.compile(r"(?i)(?<![A-Za-z])(?:un)?block(?:s|ed|ing)?(?![A-Za-z])")
+
+
+def _command_words(pattern: str) -> List[str]:
+    """`git push * main` as git, push, main: the words of a breaking command without what stands for any words."""
+    return [word for word in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", pattern.replace("*", " ")) if word]
+
+
+def _path_words(text: str) -> List[str]:
+    """What is written like a file or folder in a message: `generated/`, `src/api/users.ts`, `schema.sql`."""
+    found = []  # type: List[str]
+    for word in re.split(r"[\s`'\"()\[\]<>{}|,;=*!?]+", text):
+        word = word.rstrip(".:")
+        while word.startswith("./"):
+            word = word[2:]
+        if word and len(word) <= 300 and not word.startswith(("/", "~", "-", "http")) and ("/" in word or re.search(r"\.[A-Za-z0-9]{1,8}$", word)):
+            found.append(word.strip("/"))
+    return [word for word in found if word]
+
+
+def _names_action_in(entry: Entry, text: str) -> bool:
+    for pattern in entry.breaks_commands:
+        words = _command_words(pattern)
+        if not words:
+            continue
+        phrase = r"(?i)(?<![\w-])" + r"\s+".join(re.escape(word) for word in words) + r"(?![\w-])"
+        if re.search(phrase, text):  # the command as it is typed
+            return True
+        telling = [word for word in words[1:] if len(word) >= 3]  # "push to main" for `git push * main`
+        if len(telling) >= 2 and all(scope.task_matches([word], text) for word in telling):
+            return True
+    return any(scope.path_matches(entry.breaks_paths, word) for word in _path_words(text))
+
+
+def asks_for_action(entry: Entry, message: str) -> bool:
+    """Whether one sentence of the message names the action that breaks the entry, and does not say no to it."""
+    for sentence in _SENTENCE_END.split(message):
+        if sentence.strip() and not _NOT.search(sentence) and _names_action_in(entry, sentence):
+            return True
+    return False
+
+
+def speaks_of(entry: Entry, message: str) -> bool:
+    """Whether the message names this entry in some way: its id, its action, or words of its rule or of what breaks it."""
+    if re.search(r"(?<![a-z0-9-])%s(?![a-z0-9-])" % re.escape(entry.id), message.lower()) or _names_action_in(entry, message):
+        return True
+    said = dedupe.tokens(message)
+    strong = set()  # words of what breaks it: one is enough
+    for pattern in entry.breaks_commands + entry.breaks_paths:
+        strong |= set(word for word in dedupe.tokens(pattern.replace("*", " ")) if len(word) >= 3 and word not in _PLAIN)
+    if strong & said:
+        return True
+    telling = set(word for word in dedupe.tokens(entry.rule) if len(word) >= 3 and word not in _PLAIN)
+    return len(telling & said) >= 2
+
+
+def speaks_of_a_block(message: str) -> bool:
+    return _BLOCK_WORD.search(message) is not None
+
+
 def _deny(reason: str) -> Dict[str, str]:
     return {"permissionDecision": "deny", "permissionDecisionReason": reason}
 
@@ -138,15 +217,15 @@ def _changed(tool: str, tool_input: dict, cwd: str) -> List[Tuple[str, bool]]:
         return [(_full(path, cwd), False) for path in named if isinstance(path, str) and path]
     if tool != "Bash" or not isinstance(tool_input.get("command"), str):
         return []
-    redirected = []  # type: List[str]
+    redirected = []  # type: List[Tuple[int, str]]
     commands = scope.commands_in(tool_input["command"], written=redirected)
     found = []  # type: List[Tuple[str, bool]]
-    for word, below_too in scope.changed_by(commands, redirected, cwd):
-        if len(word) > 400:
+    for path, below_too in scope.changed_by(commands, redirected, cwd):
+        if len(path) > 1000:
             continue
-        if scope.has_wildcard(word):  # rm generated/*.ts: what the folder holds
-            word, below_too = scope.static_prefix(word) or ".", True
-        found.append((_full(word, cwd), below_too))
+        if scope.has_wildcard(path):  # rm generated/*.ts: what the folder holds
+            path, below_too = scope.static_prefix(path) or os.sep, True
+        found.append((_full(path, cwd), below_too))
     return found
 
 
@@ -251,6 +330,7 @@ def for_tool(tool: str, tool_input: dict, cwd: str, call: dict, env: dict, root:
     notes = turn.read()
     granted = set(note[len("grant:"):] for note in notes if note.startswith("grant:"))
     passes = set(note[len("pass:"):] for note in notes if note.startswith("pass:"))
+    wished = set(note[len("wish:"):] for note in notes if note.startswith("wish:"))  # the person's message asks for the action itself
     changed = _changed(tool, tool_input, cwd)
 
     if blocked:  # the plugin's own files, and the nsit commands that would take a rule out of the way
@@ -305,7 +385,11 @@ def for_tool(tool: str, tool_input: dict, cwd: str, call: dict, env: dict, root:
             if held.add([entry.id for entry in new]):
                 given.add([entry.id for entry in new])
                 texts = []
-                for words, some in ((HELD, [entry for entry in new if entry.block != "off"]), (HELD_LIFTED, [entry for entry in new if entry.block == "off"])):
+                for words, some in (
+                    (HELD, [entry for entry in new if entry.block != "off" and entry.id not in wished]),
+                    (HELD_ASKED, [entry for entry in new if entry.block != "off" and entry.id in wished]),
+                    (HELD_LIFTED, [entry for entry in new if entry.block == "off"]),
+                ):
                     if some:
                         texts.append(words % (what, "\n".join(line(entry) for entry in some)))
                 return _deny("\n\n".join(texts))
@@ -313,7 +397,7 @@ def for_tool(tool: str, tool_input: dict, cwd: str, call: dict, env: dict, root:
         # Done anyway after the reminder. The call goes on; whether it runs is for the person and Claude Code to say.
         # It is noted here and counted by after_tool() once it has run. A block the person lifted is never counted.
         mark = _call_id(call)
-        counted = [entry for entry in watched if entry.block != "off"]
+        counted = [entry for entry in watched if entry.block != "off" and entry.id not in wished]  # what the person asked for is no breach
         if counted and mark:
             mine.add(["broke:%s:%s" % (entry.id, mark) for entry in counted])
     return {"additionalContext": "\n\n".join(context)} if context else None

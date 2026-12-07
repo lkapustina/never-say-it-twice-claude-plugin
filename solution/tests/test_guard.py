@@ -92,6 +92,41 @@ class HeldThenBlockedTest(GuardCase):
         self.assertIn("noted on entry `%s` that its rule was broken" % NPM, note)
         self.assertIn("broken: 1\n", self.read(NPM))
 
+    def test_what_the_persons_own_message_asks_for_is_reminded_once_and_never_counted(self):
+        self.assertEqual(self.nsit("add", "--id", "no-seed", "--rule", "Never run the seed script on the shared database.", "--why", "It wipes the data.", "--breaks-command", "npm run seed*")[0], 0)
+        self.assertEqual(self.says("Run npm run seed anyway, I have a backup. You may do it this once."), "")  # nothing to lift: no note
+        reason = self.denied(self.before("Bash", command="npm run seed"))
+        self.assertTrue(reason.startswith("Held back once by the never-say-it-twice plugin, as a reminder: this command goes against a rule"))
+        self.assertIn("The person's message of this turn asks for this action, so nothing is counted and nothing is blocked.", reason)
+        self.assertNotIn("blocks this action from then on", reason)
+        for _attempt in range(2):
+            self.assertEqual(self.before("Bash", command="npm run seed"), {})
+            self.assertEqual(self.after("Bash", command="npm run seed"), "")
+        text = self.read("no-seed")
+        self.assertNotIn("broken:", text)
+        self.assertNotIn("block:", text)
+        # A later message that does not ask for it: done again now, it is a breach.
+        self.says("Now add a column to the users table.")
+        self.assertEqual(self.before("Bash", command="npm run seed"), {})
+        self.assertIn("its rule was broken (1 time", self.after("Bash", command="npm run seed"))
+
+    def test_a_file_the_person_names_is_reminded_once_and_never_counted(self):
+        self.says("Set the version in generated/api.ts to 2 by editing that file directly, I know it is generated.")
+        self.assertIn("The person's message of this turn asks for this action", self.denied(self.edit()))
+        self.assertNotIn("permissionDecision", self.edit())
+        self.assertEqual(self.edited(), "")
+        self.assertNotIn("broken:", self.read(GEN))
+
+    def test_a_message_that_says_no_to_the_action_or_names_another_one_asks_for_nothing(self):
+        for message in ("Do not edit generated/api.ts, change the schema.", "You edited generated/api.ts again, never do that.", "Fix the typo in src/app.ts.", "Regenerate the client."):
+            self.session = "session-for-" + str(len(message))
+            self.says(message)
+            self.assertIn("blocks this action from then on", self.denied(self.edit()), message)
+            self.assertNotIn("permissionDecision", self.edit())
+            self.assertIn("its rule was broken", self.edited(), message)
+            self.assertEqual(self.nsit("update", GEN, "--no-breaks")[0], 0)  # start again for the next message
+            self.assertEqual(self.nsit("update", GEN, "--breaks-path", "generated/**")[0], 0)
+
     def test_from_then_on_it_is_denied_every_time_in_every_session(self):
         self.break_it()
         for session in (self.session, "the-next-session", "one-more-session"):
@@ -136,6 +171,10 @@ class HeldThenBlockedTest(GuardCase):
             "sed -i 's/a/b/' generated/api.ts",
             "touch generated/new.ts",
             "sh -c 'echo x > generated/api.ts'",
+            "cd generated && rm api.ts",
+            "cd generated; echo x > api.ts",
+            "cd src && rm ../generated/api.ts",
+            "git -C generated rm api.ts",
             "git checkout -- generated/api.ts",
             "cat > generated/api.ts <<'EOF'\nexport const a = 1\nEOF",
             "rm -rf .",
@@ -144,8 +183,9 @@ class HeldThenBlockedTest(GuardCase):
 
     def test_a_command_that_writes_elsewhere_is_left_alone(self):
         self.block()
-        for command in ("echo x > src/out.ts", "cp README.md .", "rm -rf build", "touch src/generated.ts", "git commit -m 'rm -rf generated'", "echo 'rm -rf generated'"):
+        for command in ("echo x > src/out.ts", "cp README.md .", "rm -rf build", "touch src/generated.ts", "git commit -m 'rm -rf generated'", "echo 'rm -rf generated'", "cd src && rm app.ts"):
             self.assertEqual(self.before("Bash", command=command), {}, command)
+        self.assertNotIn("permissionDecision", self.before("Bash", command="cd generated && ls && cd .. && rm README.md"))
         self.assertNotIn("permissionDecision", self.before("Bash", command="cp generated/api.ts src/"))  # read there, written elsewhere
 
     def test_a_command_that_breaks_a_rule(self):
@@ -291,9 +331,48 @@ class PersonTest(GuardCase):
         self.block()
         self.assertEqual(self.says("yes"), "")  # a yes out of the blue: nothing was stopped that it could answer
         self.denied(self.before("Bash", command="nsit unblock %s --why x" % GEN))
-        for message in ("Fix the failing test.", "Add an exception handler to the parser.", "The request is blocked by CORS, look at the headers.", "Anyway, what does the Makefile do?"):
+        for message in (
+            "Fix the failing test.",
+            "Add an exception handler to the parser.",
+            "The request is blocked by CORS, look at the headers.",
+            "Anyway, what does the Makefile do?",
+            "You can find the config in src/config.ts",
+            "Remove the unused rule from eslint config",
+            "You may use a dict here, it is fine to change the tests.",
+            "Allow null values in the schema of the orders table.",
+            "Please retire the old logger entry point this once.",
+        ):
+            self.assertEqual(self.says(message), "", message)
+        self.denied(self.before("Bash", command="nsit unblock %s --why x" % GEN))
+        # Nor does it after a call was stopped: these are no answer to "may I?".
+        for message in ("You can find the config in src/config.ts", "Remove the unused rule from eslint config", "Fix the failing test."):
             self.assertEqual(self.says(message), "", message)
             self.denied(self.before("Bash", command="nsit unblock %s --why x" % GEN))
+
+    def test_loose_words_count_when_the_message_names_the_entry(self):
+        self.block()
+        self.block(NPM)
+        for message, ids in (
+            ("You may edit generated/api.ts this once.", [GEN]),  # the file
+            ("Allow hand edits of the generated client for today.", [GEN]),  # a word of what breaks it
+            ("It is fine to run npm install here, allow it.", [NPM]),  # the command
+            ("Please retire the rule about pnpm and npm packages.", [NPM]),  # words of the rule
+            ("You can drop %s now." % GEN, [GEN]),  # its id
+            ("The edit is blocked. Allow it this once.", [GEN, NPM]),  # a block, without saying which
+            ("Lift the block on generated/.", [GEN]),  # a block, and which
+        ):
+            note = self.says(message)
+            for entry_id in (GEN, NPM):
+                self.assertEqual("id: %s)" % entry_id in note, entry_id in ids, message)
+                answer = self.before("Bash", command="nsit unblock %s --why 'Ada said so.'" % entry_id)
+                self.assertEqual(answer.get("permissionDecision"), "allow" if entry_id in ids else "deny", message)
+
+    def test_loose_words_also_answer_what_was_stopped_in_the_turn_before(self):
+        self.block()
+        self.says("Fix the typo in the client.")
+        self.denied(self.edit())
+        self.assertIn(GEN, self.says("I allow it, the generator is down."))
+        self.assertEqual(self.before("Bash", command="nsit allow %s --why 'Ada: the generator is down.'" % GEN).get("permissionDecision"), "allow")
 
     def test_a_yes_answers_what_a_block_stopped_in_the_turn_before(self):
         self.block()

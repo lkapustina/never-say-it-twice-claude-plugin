@@ -8,6 +8,7 @@
     nsit allow      let a blocked action through for the rest of this turn
     nsit list       show the entries
     nsit show       print one entry file
+    nsit tidy       show what the memory and the project's instruction files say twice or two ways
 
 Every write checks the entry, refuses secrets and duplicates, and then writes one file.
 
@@ -22,7 +23,7 @@ import subprocess
 import sys
 from typing import List, Optional, Sequence, Tuple
 
-from . import dedupe, gitlocal, secretscan, stale, until
+from . import dedupe, gitlocal, instructions, secretscan, stale, tidy, until
 from .scope import path_regex
 from .store import ID_RE, Entry, Store, clean, find_root, is_date, parse_check, slug, validate
 
@@ -67,6 +68,13 @@ class Run(object):
         self.out = out
         self.today = today
         self._known = None  # type: Optional[List[secretscan.Known]]
+        self._files = None  # type: Optional[instructions.Files]
+
+    def files(self) -> instructions.Files:
+        """The project's instruction files (CLAUDE.md and the like), read once."""
+        if self._files is None:
+            self._files = instructions.Files(self.store.root)
+        return self._files
 
     def say(self, text: str) -> None:
         self.out.write(text + "\n")
@@ -163,6 +171,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     show = action("show", "print one entry file")
     show.add_argument("id")
+
+    action("tidy", "show what the memory and the project's instruction files say twice or two ways; changes nothing")
     return parser
 
 
@@ -357,6 +367,81 @@ def _describe(run: Run, entry: Entry, entries: List[Entry], skip: Sequence[str] 
             run.say('  %s: "%s"' % (item.id, item.rule))
 
 
+MOST_LINES = 6
+ON_SUBJECT = (
+    "on the same subject in the project's instruction files:\n%s\n"
+    "The project must not say one thing twice, or two different things. Read these lines. One that this entry replaces "
+    "or contradicts is outdated: remove it with the Edit tool, or cut it down to what still holds. One that says the "
+    "same as this entry: remove it too, the entry says it now. One about something else: leave it. Tell the person in "
+    "one line what you changed."
+)
+ON_ENDED_SUBJECT = (
+    "lines of the project's instruction files on the subject of the entry that ended:\n%s\n"
+    "One that still says what the ended entry said is outdated: remove or replace it with the Edit tool, and tell the "
+    "person in one line. One about something else: leave it."
+)
+NONE_FOUND = (
+    "no line of the project's instruction files (%s) matched this entry by its words. If you know of a line there that "
+    "this entry replaces, contradicts or repeats, remove it with the Edit tool and tell the person in one line."
+)
+REPEATS = (
+    "not saved: %s already says this:\n  %s\n"
+    "An entry that only repeats an instruction file is not kept: that file is read at the start of every session.\n"
+    "If the entry adds something the line does not say (the reason, an end, where it applies, what breaks it), give "
+    "that and run the command again. If the line is outdated and the entry replaces it, word the rule as it holds now."
+)
+_NO_REASON = frozenset(("", "not stated", "none", "unknown", "no reason given", "n a", "not given"))
+
+
+def _lines_text(found: Sequence[instructions.Found]) -> str:
+    lines = ["  %s: %s" % (item.line.place, item.line.quoted(160)) for item in found[:MOST_LINES]]
+    if len(found) > MOST_LINES:
+        lines.append("  and %d more: `nsit tidy` shows what repeats" % (len(found) - MOST_LINES))
+    return "\n".join(lines)
+
+
+def _on_subject(run: Run, entries: Sequence[Entry]) -> List[instructions.Found]:
+    """The lines of the instruction files on the subject of these entries, each line once. Empty when anything goes wrong."""
+    found = []  # type: List[instructions.Found]
+    try:
+        for entry in entries:
+            found += [item for item in instructions.for_entry(run.files(), entry) if item.line.place not in [other.line.place for other in found]]
+    except Exception:
+        return []
+    return found
+
+
+def _adds_nothing(entry: Entry, line: instructions.Line) -> bool:
+    """Whether an entry says no more than a line of an instruction file does: no reason of its own, no scope, no end, no block."""
+    if entry.scoped or entry.until or entry.until_check or entry.guarded or entry.instead:
+        return False
+    if dedupe.normalized(entry.why) in _NO_REASON:
+        return True
+    own = dedupe.tokens(entry.why) - line.words - dedupe.tokens(entry.rule) - instructions.COMMON
+    return len(own) < 2
+
+
+def _say_lines(run: Run, entries: Sequence[Entry]) -> None:
+    """After a new rule is saved: the lines of the instruction files on its subject, or one line that none was found."""
+    found = _on_subject(run, entries)
+    if found:
+        run.say(ON_SUBJECT % _lines_text(found))
+        return
+    try:
+        names = [name for name, _count in run.files().sizes]
+    except Exception:
+        names = []
+    if names:
+        run.say(NONE_FOUND % ", ".join(names))
+
+
+def _check_repeats(run: Run, entry: Entry) -> None:
+    """Refuse an entry that only repeats what an instruction file already says."""
+    for item in _on_subject(run, [entry]):
+        if item.near == "same" and _adds_nothing(entry, item.line):
+            raise Stop(DUPLICATE, REPEATS % (item.line.place, item.line.quoted(160)))
+
+
 def _add(args: argparse.Namespace, run: Run) -> int:
     scope = _scope(args)
     if scope is None:
@@ -390,9 +475,11 @@ def _add(args: argparse.Namespace, run: Run) -> int:
         entry.id = run.store.free_id(slug(entry.rule))
     _check(run, entry)
     _check_new_rule(entry, entries, args.distinct_from, skip=())
+    _check_repeats(run, entry)
     run.store.save(entry)
     run.say("saved %s (%s)" % (entry.id, run.store.relative_path(entry.id)))
     _describe(run, entry, entries)
+    _say_lines(run, [entry])
     return OK
 
 
@@ -427,6 +514,9 @@ def _update(args: argparse.Namespace, run: Run) -> int:
     run.store.save(entry)
     run.say("updated %s (%s)" % (entry.id, run.store.relative_path(entry.id)))
     _describe(run, entry, entries)
+    found = _on_subject(run, [entry])
+    if found:
+        run.say(ON_SUBJECT % _lines_text(found))
     return OK
 
 
@@ -471,6 +561,7 @@ def _supersede(args: argparse.Namespace, run: Run) -> int:
     run.say("saved %s (%s)" % (new.id, run.store.relative_path(new.id)))
     run.say("  it replaces %s, which is now marked superseded" % old.id)
     _describe(run, new, entries, skip=(old.id,))
+    _say_lines(run, [new, old])  # a line that still says the old rule is the one to find
     return OK
 
 
@@ -485,6 +576,9 @@ def _retire(args: argparse.Namespace, run: Run) -> int:
     _check(run, entry)
     run.store.save(entry)
     run.say("retired %s (%s)" % (entry.id, run.store.relative_path(entry.id)))
+    found = _on_subject(run, [entry])
+    if found:
+        run.say(ON_ENDED_SUBJECT % _lines_text(found))
     return OK
 
 
@@ -557,9 +651,54 @@ def _show(args: argparse.Namespace, run: Run) -> int:
     return OK
 
 
+def _tidy(args: argparse.Namespace, run: Run) -> int:
+    """Everything there is to tidy, for the person who asks to clean up the instructions. Reads only."""
+    from . import session_start  # here: it is the hooks' module, and only this action needs it
+
+    entries, unreadable = run.store.load()
+    known = run.known_secrets()
+    clean = [entry for entry in entries if not secretscan.scan_all(entry.texts(), known)]
+    active = [entry for entry in clean if entry.status == "active"]
+    files = run.files()
+    if files:
+        run.say("instruction files: " + ", ".join("%s (%d lines)" % pair for pair in files.sizes) + "; the budget for one is %d lines" % instructions.BUDGET_LINES)
+    else:
+        run.say("instruction files: none found (CLAUDE.md, .claude/CLAUDE.md, CLAUDE.local.md, CLAUDE.md in subfolders)")
+    index = session_start.render(active, [], [])
+    left = len(active) - index.count("\n- ")
+    form = "in few words" if session_start.SHORT_ALL in index else "the scoped ones in few words" if session_start.SHORT_SCOPED in index else "in full"
+    run.say(
+        "memory: %d active %s, %d ended; the list at the start of a session takes %d of %d characters, with the entries %s%s"
+        % (len(active), "entry" if len(active) == 1 else "entries", len(entries) - len([e for e in entries if e.status == "active"]), len(index),
+           session_start.BUDGET, form, " and %d left out" % left if left > 0 else "")
+    )
+    notes = [note.text for note in tidy.look(files, clean, run.today, seconds=5.0, wide=True)]
+    try:
+        outdated, gone = stale.look(active, run.store.root, run.env)
+    except Exception:
+        outdated, gone = [], []
+    for entry, findings in outdated:
+        notes.append("entry `%s` is about paths that match no file any more: %s" % (entry.id, ", ".join(finding.text() for finding in findings[:4])))
+    for name in sorted(set(name for name, _finding in gone)):
+        notes.append("`%s` names paths that are gone: %s" % (name, ", ".join(finding.text() for source, finding in gone if source == name)))
+    for entry in entries:
+        if entry.problems:
+            notes.append("entry `%s` has something to fix: %s" % (entry.id, "; ".join(entry.problems)))
+    notes += ["%s %s" % pair for pair in unreadable]
+    notes += ["entry file %s.md looks like it holds a secret: tell the person, and do not repeat its text" % entry.id for entry in entries if entry not in clean]
+    if not notes:
+        run.say("nothing to tidy: no line of the instruction files repeats or contradicts an entry by its words, and no entry needs a look")
+        return OK
+    run.say("to look at (%d):" % len(notes))
+    for note in notes:
+        run.say("  " + note)
+    run.say(tidy.HOW)
+    return OK
+
+
 ACTIONS = {
     "add": _add, "update": _update, "supersede": _supersede, "retire": _retire, "unblock": _unblock, "allow": _allow,
-    "list": _list, "show": _show,
+    "list": _list, "show": _show, "tidy": _tidy,
 }
 
 

@@ -61,10 +61,65 @@ class IndexTest(SessionStartCase):
         text = self.start()
         self.assertLessEqual(len(text), session_start.BUDGET)
         self.assertNotEqual(text.lstrip()[:1], "{")  # Claude Code would read that as JSON
-        shown = text.count("\n- ")
-        self.assertGreater(shown, 20)
-        self.assertIn("%d more not shown here: run `nsit list`." % (120 - shown), text)
+        self.assertEqual(text.count("\n- "), 120)  # all of them, in few words
+        self.assertIn(session_start.SHORT_ALL, text)
+        self.assertIn("\n- Rule number 7 about module 7. (id: rule-007)\n", text)
+        self.assertNotIn("Reason 7,", text)
         self.assertIn("## Keeping the memory", text)
+
+    def many(self, everywhere, scoped):
+        """Entries of a realistic length: a rule of about 100 characters and a reason of about 110."""
+        made = []
+        for number in range(everywhere + scoped):
+            made.append(
+                Entry(
+                    id="entry-%03d" % number,
+                    rule="Rule %03d: never change the public interface of module %03d without a second reviewer from the team." % (number, number),
+                    why="Reason %03d: the last incident came from a change nobody else had looked at, and it took a day." % number,
+                    who="Ada Example", when="2026-11-%02d" % (number % 28 + 1), source="chat",
+                    paths=["src/module-%03d/**" % number] if number >= everywhere else [],
+                )
+            )
+        return made
+
+    def test_as_long_as_they_fit_entries_are_listed_in_full(self):
+        text = session_start.render(self.many(6, 10), [], [])
+        self.assertEqual(text.count(" Why: Reason "), 16)
+        self.assertNotIn("in few words", text)
+        self.assertNotIn("not listed here", text)
+
+    def test_room_is_saved_on_the_scoped_entries_first(self):
+        text = session_start.render(self.many(8, 30), [], [])
+        self.assertLessEqual(len(text), session_start.BUDGET)
+        self.assertIn(session_start.SHORT_SCOPED, text)
+        self.assertEqual(text.count(" Why: Reason "), 8)  # the ones for everywhere keep their reason: they come up nowhere else
+        self.assertEqual(text.count("\n- "), 38)
+        self.assertIn("\n- [paths: src/module-020/**] Rule 020: never change the public interface of module 020 without a second reviewer from the team. (id: entry-020)\n", text)
+
+    def test_then_on_all_and_only_then_are_entries_left_out_scoped_ones_first(self):
+        text = session_start.render(self.many(20, 30), [], [])
+        self.assertLessEqual(len(text), session_start.BUDGET)
+        self.assertIn(session_start.SHORT_ALL, text)
+        self.assertEqual(text.count("\n- "), 50)
+        text = session_start.render(self.many(40, 110), [], [])
+        self.assertLessEqual(len(text), session_start.BUDGET)
+        listed = text.count("\n- ")
+        self.assertGreater(listed, 40)  # every entry for everywhere, and as many scoped ones as fit
+        self.assertEqual(text.count("\n- Rule "), 40)
+        self.assertIn("%d more entries are not listed here, 0 of them for everywhere: there are more entries than fit. `nsit list` shows all." % (150 - listed), text)
+        self.assertIn("A scoped entry is still given to you in full the first time you touch what it is about.", text)
+        self.assertIn("`nsit tidy` shows what can go", text)
+        text = session_start.render(self.many(150, 0), [], [])
+        self.assertLessEqual(len(text), session_start.BUDGET)
+        listed = text.count("\n- ")
+        self.assertIn("%d more entries are not listed here, %d of them for everywhere" % (150 - listed, 150 - listed), text)
+
+    def test_a_blocked_entry_comes_first_and_says_so_in_few_words_too(self):
+        entries = self.many(20, 30)
+        entries[45].breaks_paths, entries[45].block = ["src/module-045/**"], "on"
+        text = session_start.render(entries, [], [])
+        self.assertIn(" BLOCKED: changing `src/module-045/**` is denied by the plugin. (id: entry-045)", text)
+        self.assertLess(text.index("id: entry-045"), text.index("id: entry-049"))
 
     def test_newest_first(self):
         self.store.save(Entry(id="old", rule="Old rule.", why="W.", who="A", when="2026-01-01", source="chat"))
@@ -257,8 +312,8 @@ class StaleTest(GitCase):
             "or end it with `nsit retire <id> --why '...'` if the rule has no place any more. Tell the person which you did.\n"
             "  - `every-file-src-api-starts-owner`: `src/api/**` (git shows it moved to `src/http`)\n"
             "- `CLAUDE.md` names paths that are no longer there: `src/api` (git shows it moved to `src/http`), "
-            "`src/api/users.js` (git shows it moved to `src/http/users.js`). Propose an edit of that file to the person, and make it only "
-            "when they agree; the plugin never changes it.\n",
+            "`src/api/users.js` (git shows it moved to `src/http/users.js`). Put them right in that file with the Edit tool (the new place, "
+            "or remove the line if it has no place any more) and tell the person in one line; the plugin never changes that file.\n",
             text,
         )
         self.assertIn("- [paths: src/web/**] Format dates with the helper. Why: The person said so in the first session. (tester, 2026-12-06; id: format-dates-helper)\n", text)

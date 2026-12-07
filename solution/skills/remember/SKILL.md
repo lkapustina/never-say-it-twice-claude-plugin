@@ -1,6 +1,6 @@
 ---
 name: remember
-description: Record a decision, rule, habit or lesson of this project in its memory, so that later sessions know it without being told again. Use when the person agrees or decides something for the project (even in passing), says "from now on", "we always", "we never" or "leave X alone until Y", explains why something is done a certain way, corrects how you work, says a rule was broken again ("you did it again"), or when a command failed and you found out how the project really works. Not for a request that is only about the task at hand, even when it says "always" or "never" ("this function should never return None"). Also use to change, replace or end an entry that is outdated, contradicted, marked stale, or whose condition has been met, and to turn on, or at the person's request lift, the block of a rule.
+description: Record a decision, rule, habit or lesson of this project in its memory, so that later sessions know it without being told again. Use when the person agrees or decides something for the project (even in passing), says "from now on", "we always", "we never" or "leave X alone until Y", explains why something is done a certain way, corrects how you work, says a rule was broken again ("you did it again"), or when a command failed and you found out how the project really works. Not for a request that is only about the task at hand, even when it says "always" or "never" ("this function should never return None"). Also use to change, replace or end an entry that is outdated, contradicted, marked stale, or whose condition has been met, to turn on, or at the person's request lift, the block of a rule, and when the person asks to clean up or tidy the project's instructions (CLAUDE.md and the memory).
 ---
 
 # Keeping the project memory
@@ -131,7 +131,7 @@ nsit update never-edit-generated-by-hand --block
 ```
 
 - An entry there is: `nsit update <id> --breaks-command '…' --block` or `--breaks-path '…'`. If it already names what breaks it, `nsit update <id> --block` is enough.
-- No entry yet, also when the rule is only written in `CLAUDE.md`: make the entry together with its block, `nsit add --rule '…' --why '…' --breaks-path '…' --instead '…' --block --source 'CLAUDE.md'`. Leave `CLAUDE.md` as it is.
+- No entry yet, also when the rule is only written in `CLAUDE.md`: make the entry together with its block, `nsit add --rule '…' --why '…' --breaks-path '…' --instead '…' --block --source 'CLAUDE.md'`. `nsit` then shows the line in `CLAUDE.md` that says the same: remove it there, the entry says it now.
 - Name the narrowest action that really is the breach. A block on `'git push*'` stops every push; `'git push * main'` stops the one that is forbidden. If no command or path stands for the breach (a style rule, for example), say so and record the correction without a block.
 
 ## A block is the person's to lift
@@ -153,7 +153,7 @@ The index at the start of the session, or a note next to a message, tells you wh
 - **The plugin ended an entry**, because its day has passed or its condition is met. It no longer applies. Tell the person in one line. The file stays, with `status: expired`, the day and the reason. If the rule should still hold, add it again with a new end.
 - **A message reads as if a condition in words has happened** ("the redesign is merged"). The note names the entry. Check that it is so: look at the code or at git, or ask. If it is, `nsit retire <id> --why '…'` and tell the person. If not, leave the entry.
 - **An entry is marked stale**: its paths match no file any more. Where git shows a rename, the new place is named. If the rule still holds for the files in their new place, give the entry its new paths, for example `nsit update <id> --path 'src/http/**'`. The scope you pass replaces the old one, so repeat every `--path`, `--command` and `--task` that should stay. If the rule has no place any more, `nsit retire <id> --why '…'`. Tell the person which you did.
-- **`CLAUDE.md` names paths that are gone.** Propose the edit of `CLAUDE.md` to the person, and make it only when they agree.
+- **`CLAUDE.md` names paths that are gone.** Put the path right in `CLAUDE.md` with the Edit tool (the new place, where one is named), or remove the line if it has no place any more, and tell the person in one line.
 
 ## Never a secret
 
@@ -163,9 +163,23 @@ Never put a secret value in an entry: no key, token, password, connection string
 
 Tell the person in one line what you kept and where, for example: "Kept in the project memory: run the tests with pnpm, not npm (`.never-say-it-twice/entries/run-tests-pnpm-test-never-npm.md`)."
 
-## CLAUDE.md
+## CLAUDE.md and the memory: each thing once
 
-The memory lives in the store, not in `CLAUDE.md`: don't copy entries there. If a line in `CLAUDE.md` is contradicted by what was just decided, propose the change to that line as a normal edit, for the person to accept, and keep the reason in an entry.
+The project's instructions are in two places: this memory, and the instruction files Claude Code loads by itself (`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `CLAUDE.md` in subfolders). When your turn ends they must not say two different things, or the same thing twice.
+
+After `nsit add`, `update`, `supersede` or `retire`, `nsit` prints the lines of those files that are on the entry's subject, with file and line number. It finds them by their words and cannot judge them, so read each one:
+
+- The entry replaces or contradicts the line (the file says "Use npm for all installs", the person says "we moved to pnpm"): the line is outdated. Remove it with the Edit tool, or cut it down to what still holds.
+- The line says the same as the entry: remove the line. The entry says it now, with its reason.
+- The line is about something else: leave it.
+
+Tell the person in one line what you changed, and in which file. The plugin itself never writes to these files; you do, like any other edit.
+
+- `nsit` does not find every such line. If you know of one that the new entry replaces or contradicts, treat it the same way, listed or not.
+- When `nsit add` answers that an instruction file already says this (exit 3), there is nothing to keep: that file is read at the start of every session. Add the entry only when it carries something the line does not: the reason, an end, where it applies, what breaks it.
+- Don't copy entries into `CLAUDE.md`, and don't add a line there that an entry already says.
+- The index at the start of a session lists, under "Needs attention", lines that repeat an entry or still say what an ended entry said, lines that are there twice, and a file that has outgrown 200 lines. Deal with them when you work in that file anyway, or when the person asks.
+- When the person asks to clean up or tidy the instructions, run `nsit tidy`. It lists all of this, and how much room the memory takes at the start of a session, and changes nothing. Then make the edits (the files with the Edit tool, the entries with `nsit`) and tell the person what you changed.
 
 ## By hand, when `nsit` cannot run
 
