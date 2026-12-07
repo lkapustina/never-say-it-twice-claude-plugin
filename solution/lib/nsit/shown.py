@@ -9,11 +9,14 @@ when a session starts.
                                      Kinds: none (entries brought up), `until` (asked about),
                                      `held` (held back because the action breaks the entry),
                                      `fails` (a hash per program whose failure was asked about).
+                                     `index` (the entries listed in this session's index: a
+                                     command an entry of that list applies to is not held back).
   <session>[...].last                the ones given most recently
   <session>[.<agent>].turn           notes about the turn in progress (Turn): its id from Claude
                                      Code, `grant:<entry id>`, `pass:<entry id>`, `wish:<entry id>`,
                                      `denied:<entry id>`, `broke:<entry id>:<id of the tool call>`,
-                                     `fail:<hash>[:<program name>]`, `ok:<hash>`, `rec`, `asked`
+                                     `fail:` or `soft:<hash>[:<program name>]`, `ok:<hash>`, `edit`,
+                                     `rec`, `asked`
 
 Nothing of what was said, of a command line or of a command's output is ever written here:
 ids, hashes and plain program names only.
@@ -59,19 +62,24 @@ def _mine(path: str) -> bool:
     return os.access(path, os.W_OK | os.X_OK)
 
 
-def folder(env: dict) -> Optional[str]:
-    """The folder that holds the session files, made if need be. None when there is no safe place."""
+def folder(env: dict, part: str = FOLDER) -> Optional[str]:
+    """The folder that holds the session files (or another `part` of the plugin's notes), made if need be.
+
+    None when there is no safe place. Claude Code names the plugin's data folder to hooks; the
+    SessionStart hook passes it on to the session's `nsit` calls as NSIT_PLUGIN_DATA.
+    """
     places = []  # type: List[str]
-    data = env.get("CLAUDE_PLUGIN_DATA")
-    if data and os.path.isabs(data):
-        places.append(data)
+    for name in ("CLAUDE_PLUGIN_DATA", "NSIT_PLUGIN_DATA"):
+        data = env.get(name)
+        if data and os.path.isabs(data) and data not in places:
+            places.append(data)
     user = str(os.getuid()) if hasattr(os, "getuid") else _UNSAFE.sub("_", env.get("USERNAME") or env.get("USER") or "user")
     places.append(os.path.join(env.get("TMPDIR") or tempfile.gettempdir(), "never-say-it-twice-" + user))
     for place in places:
         if STORE_DIR in os.path.normpath(place).split(os.sep):
             continue  # never inside a project's memory
-        if _mine(place) and _mine(os.path.join(place, FOLDER)):
-            return os.path.join(place, FOLDER)
+        if _mine(place) and _mine(os.path.join(place, part)):
+            return os.path.join(place, part)
     return None
 
 
@@ -129,6 +137,21 @@ class Shown(object):
         except OSError:
             return set()
         return self._read(self._latest) if age < MOMENT_SECONDS else set()
+
+    def put(self, ids: Iterable[str]) -> bool:
+        """Make these ids the whole list, as of now."""
+        if self.path is None:
+            return False
+        return self._write(self.path, [entry_id for entry_id in ids if ID_RE.match(entry_id)], os.O_TRUNC)
+
+    def age(self, now: Optional[float] = None) -> Optional[float]:
+        """How many seconds ago the list was last written. None when there is none."""
+        if self.path is None:
+            return None
+        try:
+            return (time.time() if now is None else now) - os.lstat(self.path).st_mtime
+        except OSError:
+            return None
 
     def add(self, ids: Iterable[str]) -> bool:
         """Note these ids as given. False when that could not be written down."""

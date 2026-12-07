@@ -181,6 +181,12 @@ class TidyTest(FilesCase):
         wide = self.notes(entries, wide=True)
         self.assertEqual(wide[0], ("subject", '`CLAUDE.md:38` is on the subject of entry `thursdays`; check that the two agree: "- Deploys go out on Tuesdays from the `release` branch."'))
 
+    def test_on_request_also_lines_said_twice_in_other_words(self):
+        self.write("CLAUDE.md", "# Git\n\n- Commit messages are written in the imperative mood.\n- Squash-merge pull requests.\n\n# Style\n\n- Write commit messages in the imperative mood.\n- Never write commit messages in the past tense.\n")
+        self.assertEqual(self.notes([]), [])  # at the start of a session: only lines in the same words
+        self.assertEqual(self.notes([], wide=True), [("twice", '`CLAUDE.md:3` and `CLAUDE.md:8` say the same thing: "- Commit messages are written in the imperative mood."')])
+        self.assertIn("`CLAUDE.md:3` and `CLAUDE.md:8` say the same thing", self.nsit("tidy")[1])
+
     def test_it_stops_with_what_it_has_when_it_takes_too_long(self):
         self.assertEqual(self.notes([entry("logger", "Use the project logger, never console.log.")], seconds=-1.0), [])
 

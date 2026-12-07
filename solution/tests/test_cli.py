@@ -582,6 +582,50 @@ class GitUntilTest(GitCase):
         self.assertIn("--until-tag: the tag v2.0 exists already", err)
 
 
+class LessonTest(ProjectCase):
+    def test_nobody_decided_a_lesson(self):
+        code, out, err = self.nsit("add", "--source", "failure", "--command", "make test", "--rule", "Run make setup once before make test.", "--why", "The test database is made by it.")
+        self.assertEqual(code, 0, err)
+        self.assertIn("  nobody: learned from a failed command, 2026-12-06; applies: commands: make test", out)
+        self.assertIn('who: "nobody: learned from a failed command"\n', self.read("run-make-setup-once-before-make"))
+        code, _out, err = self.nsit("add", "--source", "failure", "--who", "Marta, who found it", "--command", "make lint", "--rule", "Run make lint with LINT_FAST=1.", "--why", "The full run needs the network.")
+        self.assertEqual(code, 0, err)
+        self.assertIn('who: "Marta, who found it"\n', self.read("run-make-lint-lint-fast-1"))
+        self.assertIn('who: "tester"\n', self.read(self.add("Use tabs.")))  # a decision keeps the person's name
+
+    def test_an_entry_that_turns_out_to_be_a_lesson_loses_the_name_it_got_by_default(self):
+        entry_id = self.add("Run make setup once before make test.", "--command", "make test")
+        self.assertEqual(self.nsit("update", entry_id, "--source", "failure")[0], 0)
+        self.assertIn('who: "nobody: learned from a failed command"\n', self.read(entry_id))
+        other = self.add("Run make gen before the build.", "--command", "make build", "--who", "Marta")
+        self.assertEqual(self.nsit("update", other, "--source", "failure")[0], 0)
+        self.assertIn('who: "Marta"\n', self.read(other))
+
+
+class MovedPathTest(ProjectCase):
+    def test_words_that_still_name_the_old_place_are_pointed_out(self):
+        self.write("src/http/users.js", "x")
+        entry_id = self.add("Every handler in src/api/ starts with an owner line.", "--path", "src/api/**")
+        code, out, err = self.nsit("update", entry_id, "--path", "src/http/**")
+        self.assertEqual(code, 0, err)
+        self.assertIn("  note: the entry's words still name `src/api`, which is no longer among its paths. If they are outdated, put them right: nsit update %s --rule '...'" % entry_id, out)
+        code, out, _err = self.nsit("update", entry_id, "--rule", "Every handler in src/http/ starts with an owner line.")
+        self.assertEqual(code, 0)
+        self.assertNotIn("still name", out)
+
+    def test_no_note_when_the_words_fit_or_the_path_stays(self):
+        self.write("src/http/users.js", "x")
+        self.write("src/api/users.js", "x")
+        one = self.add("Every handler starts with an owner line.", "--path", "src/api/**")
+        self.assertNotIn("still name", self.nsit("update", one, "--path", "src/http/**")[1])
+        two = self.add("Handlers in src/api/ validate their input.", "--path", "src/api/**")
+        self.assertNotIn("still name", self.nsit("update", two, "--path", "src/api/**", "--path", "src/http/**")[1])  # the old place is still one of its paths
+        three = self.add("Files in src/api/v1 are frozen.", "--path", "src/api/v1/**")
+        self.assertNotIn("still name", self.nsit("update", three, "--path", "src/api/**")[1])  # wider now: the words still fit
+        four = self.add("The reason names src/api only.", "--why", "It was so in src/api before the move.", "--path", "src/api/**")
+        self.assertIn("still name `src/api`", self.nsit("update", four, "--path", "src/http/**")[1])
+
+
 class BreaksTest(ProjectCase):
     RULE = "Never edit generated/ by hand; change the schema and run make gen."
 
@@ -612,22 +656,49 @@ class BreaksTest(ProjectCase):
         self.assertNotIn("commands:", text.replace("breaks_commands:", ""))
         self.assertEqual(self.nsit("add", "--rule", "Never push to main.", "--why", WHY, "--everywhere", "--breaks-command", "git push * main")[0], 0)
 
-    def test_block_turns_the_block_on_and_counts(self):
+    def test_broken_counts_a_breach_and_turns_the_block_on(self):
         self.guarded()
-        code, out, err = self.nsit("update", "no-edits", "--block", today="2026-12-07")
+        code, out, err = self.nsit("update", "no-edits", "--broken", today="2026-12-07")
         self.assertEqual(code, 0, err)
         self.assertIn("blocked: the plugin denies changing `generated/**` from now on, in every session; only the person can lift that", out)
         text = self.read("no-edits")
         for line in ("block: on\n", "block_since: 2026-12-07\n", 'block_why: "The person said the rule was broken again."\n', "broken: 1\n", "broken_last: 2026-12-07\n"):
             self.assertIn(line, text)
-        self.assertEqual(self.nsit("update", "no-edits", "--block", today="2026-12-09")[0], 0)  # said again: counted again
+        self.assertEqual(self.nsit("update", "no-edits", "--broken", today="2026-12-09")[0], 0)  # said again: counted again
         text = self.read("no-edits")
         self.assertIn("block_since: 2026-12-07\n", text)
         self.assertIn("broken: 2\n", text)
         self.assertIn("broken_last: 2026-12-09\n", text)
 
+    def test_block_alone_turns_it_on_and_counts_nothing(self):
+        self.guarded()
+        code, out, err = self.nsit("update", "no-edits", "--block", today="2026-12-07")
+        self.assertEqual(code, 0, err)
+        self.assertIn("blocked: the plugin denies changing `generated/**`", out)
+        text = self.read("no-edits")
+        self.assertIn("block: on\n", text)
+        self.assertIn('block_why: "Turned on with --block, without a counted breach."\n', text)  # nobody said it was broken
+        self.assertNotIn("broken", text)
+
+    def test_the_reason_for_a_block_can_be_given(self):
+        out = self.guarded("--block", "--block-why", "Ada: so that it cannot be done by habit.")
+        self.assertIn("blocked:", out)
+        text = self.read("no-edits")
+        self.assertIn('block_why: "Ada: so that it cannot be done by habit."\n', text)
+        self.assertNotIn("broken", text)
+        self.assertEqual(self.nsit("update", "no-edits", "--block-why", "Ada and Tom agreed on it.")[0], 0)  # the block is on: its reason can be put right
+        self.assertIn('block_why: "Ada and Tom agreed on it."\n', self.read("no-edits"))
+        self.assertEqual(self.nsit("update", "no-edits", "--broken", "--block-why", "Tom: edited by hand again.")[0], 0)
+        text = self.read("no-edits")
+        self.assertIn('block_why: "Tom: edited by hand again."\n', text)
+        self.assertIn("broken: 1\n", text)
+        self.add("Use tabs.")
+        code, _out, err = self.nsit("update", "use-tabs", "--block-why", "no block here")
+        self.assertEqual(code, 2)
+        self.assertIn("--block-why goes with --block or --broken", err)
+
     def test_an_entry_is_made_together_with_its_block(self):
-        out = self.guarded("--block", "--source", "CLAUDE.md")
+        out = self.guarded("--broken", "--source", "CLAUDE.md")
         self.assertIn("blocked: the plugin denies changing `generated/**`", out)
         text = self.read("no-edits")
         self.assertIn("block: on\n", text)
@@ -638,14 +709,15 @@ class BreaksTest(ProjectCase):
         self.add("Use tabs.")
         code, _out, err = self.nsit("update", "use-tabs", "--block")
         self.assertEqual(code, 2)
-        self.assertIn("--block needs the action that breaks the rule", err)
+        self.assertIn("a block needs the action that breaks the rule", err)
+        self.assertEqual(self.nsit("update", "use-tabs", "--broken")[0], 2)
         self.assertEqual(self.nsit("add", "--rule", "Use spaces.", "--why", WHY, "--everywhere", "--block")[0], 2)
         self.assertEqual(self.nsit("update", "use-tabs", "--breaks-command", "* --tabs")[0], 2)
         self.assertEqual(self.nsit("update", "use-tabs", "--breaks-command", "prettier --use-tabs*", "--block")[0], 0)
         self.assertIn("block: on\n", self.read("use-tabs"))
 
     def test_the_actions_can_be_replaced_or_taken_away(self):
-        self.guarded("--block")
+        self.guarded("--broken")
         self.assertEqual(self.nsit("update", "no-edits", "--breaks-path", "src/generated/**")[0], 0)
         text = self.read("no-edits")
         self.assertIn('breaks_paths: ["src/generated/**"]\n', text)
@@ -665,7 +737,7 @@ class BreaksTest(ProjectCase):
         code, _out, err = self.nsit("unblock", "no-edits", "--why", "x")
         self.assertEqual(code, 2)
         self.assertIn("'no-edits' has no block", err)
-        self.nsit("update", "no-edits", "--block")
+        self.nsit("update", "no-edits", "--broken")
         self.assertEqual(self.nsit("unblock", "no-edits")[0], 2)  # --why is required
         self.assertEqual(self.nsit("unblock", "no-edits", "--why", "  ")[0], 2)
         code, out, err = self.nsit("unblock", "no-edits", "--why", "Ada: the generator is gone.", today="2026-12-08")
@@ -691,7 +763,7 @@ class BreaksTest(ProjectCase):
         self.assertEqual(self.nsit("allow", "no-edits")[0], 2)
 
     def test_a_new_rule_in_its_place_keeps_what_breaks_it_and_the_block(self):
-        self.guarded("--block", "--instead", "Run make gen.")
+        self.guarded("--broken", "--instead", "Run make gen.")
         code, out, err = self.nsit("supersede", "no-edits", "--rule", "Generated files are changed through the schema only, with make gen-all.", "--why", "The generator moved.")
         self.assertEqual(code, 0, err)
         new = out.split()[1]

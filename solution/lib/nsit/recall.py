@@ -13,6 +13,13 @@ command it is too late, because the command has run by then, and a push or an in
 taken back. So a command is held back once: Claude reads the rule, then runs the command again,
 changed or unchanged, and that one goes through.
 
+A hold-back shows in a session's record as a denied call, also when the command already followed
+the rule. So it is kept for when it is needed: a command is not held back for an entry that was
+in this session's index not long ago (INDEX_MINUTES). Claude has that rule in front of it; the
+entry then comes as a note with the result, once. It is still held back when the entry was left
+out of the index for room, was written after the index, when the index is older than that, in a
+subagent (which never saw the index), and always for an entry that names what breaks it.
+
 Each entry is given once per session (shown.py keeps the ids); after a compaction or /clear
 the list starts again. Nothing is given, and nothing is ever held back, when that list cannot
 be kept.
@@ -21,14 +28,15 @@ Claude can send several commands in one go. They are all checked before Claude h
 answer to the first, so a matching command that comes within a moment of the entry being given
 is held back as well, with a short pointer to the entry instead of its text again.
 """
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import scope, secretscan
+from . import scope, secretscan, usage
 from .session_start import line
 from .shown import Shown
 from .store import Entry, Store
 
 MOST = 5  # entries given in one go; the rest come up at the next matching call
+INDEX_MINUTES = 20  # for this long after a session's index, an entry listed there needs no hold-back
 FILE_TOOLS = ("Read", "Edit", "Write", "NotebookEdit", "Grep", "Glob")
 
 NOTE = "Project memory (never-say-it-twice): %s to %s. Follow %s there, and leave %s out of other work.\n%s"
@@ -69,7 +77,17 @@ def fresh(entries: Sequence[Entry], state: Shown, env: dict, root: str) -> List[
                 break
     if not new or not state.add([entry.id for entry in new]):
         return []
+    usage.record(env, root, [entry.id for entry in new])  # each came up, once in this session
     return new
+
+
+def in_front(call: dict, env: dict, now: Optional[float] = None) -> Set[str]:
+    """The entries Claude has in front of it from this session's index, while that is not long ago."""
+    if call.get("agent_id"):
+        return set()  # a subagent starts without the index
+    index = Shown(env, call.get("session_id"), kind="index")
+    age = index.age(now)
+    return index.ids() if age is not None and age <= INDEX_MINUTES * 60 else set()
 
 
 def _words(entries: Sequence[Entry]) -> Dict[str, str]:
@@ -122,9 +140,12 @@ def for_tool(tool: str, tool_input: dict, cwd: str, call: dict, env: dict, root:
         redirected = []  # type: List[Tuple[int, str]]
         commands = scope.commands_in(command, written=redirected)
         stop = [entry for entry in entries if any(scope.command_matches(pattern, commands) for pattern in entry.commands)]
+        known = in_front(call, env) if stop else set()
+        told = [entry for entry in stop if entry.id in known and not entry.guarded]  # in the index already: a note will do
+        stop = [entry for entry in stop if entry not in told]
         named = scope.path_words(commands + [[">"] + [word for _place, word in redirected]], root, cwd)
-        tell = [entry for entry in entries if entry not in stop and any(scope.path_matches(entry.paths, path) for path in named)]
-        what = "the files this command names"
+        tell = told + [entry for entry in entries if entry not in stop and entry not in told and any(scope.path_matches(entry.paths, path) for path in named)]
+        what = "this command" if told else "the files this command names"
     elif tool in FILE_TOOLS:
         named = _files(tool, tool_input, root, cwd)
         tell = [entry for entry in entries if any(scope.path_matches(entry.paths, path) for path in named)]

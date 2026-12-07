@@ -3,19 +3,24 @@
 Claude Code runs the PostToolUseFailure hook when a Bash command ends with a non-zero exit code,
 and hands it the command line and the output. Most failures are no lesson: a search that finds
 nothing, a test that fails while the code is being fixed. Asking about each would be noise.
-So a failure is put in one of three groups, by plain pattern matching on what the hook is given:
+So a failure is put in one of four groups, by plain pattern matching on what the hook is given:
 
-  an answer   the program is one whose exit code is an answer (grep, test, diff, ls, git diff ...),
-              or the output is the code's own report (failed tests, compiler, type and lint errors):
+  an answer   the program is one whose exit code is an answer (grep, test, diff, ls, git diff ...):
               nothing is asked, now or later.
+  the code    the output is the code's own report (failed tests, compiler, type and lint errors).
+              Nothing is asked now. It is noted for the turn, and asked about at the end only if
+              the same program worked again with no file edited in between: then it was not the
+              code after all ("the test database is missing", and `make setup` put it there).
   a lesson    the output says the command itself does not fit this project: command not found,
               a missing script, an unknown option, a missing module, a lock file or a message that
               names another tool ("use pnpm"), a service that is not running, a setting that is
               missing. Claude is asked right away, once per program in a session, to record what
               works once it knows.
-  unclear     everything else. Nothing is asked now. The failure is noted for the turn, and when
-              the turn ends without the same program having worked and without anything having
-              been recorded, the Stop hook asks once (stop.py).
+  unclear     everything else. Nothing is asked now. The failure is noted for the turn, and the
+              Stop hook asks once at the end of the turn (stop.py) unless it was settled by then:
+              something was recorded, or a file was edited and the program then worked (the code
+              was fixed). A program that worked again with no file edited in between is not
+              settled: another step made it work, and that step may be the lesson.
 
 What is kept about a failure, in the session's files, is a hash of the program's name and
 first words ("npm test") and, when it is a plain word, the program's name. Never the command
@@ -89,18 +94,19 @@ ASK = (
     "Project memory (never-say-it-twice): this command failed in a way that may say how this project really works "
     "(the wrong tool, a missing step, the wrong folder, a setting). Once you know what works instead, record it, so that the "
     "next session does not start with the same failure: `nsit add --source failure --command '<the first words of the "
-    "command that failed>' --rule '<what to do instead>' --why '<why the first one fails in this project>'`. "
-    "If the code was at fault, or it was a one-off, record nothing."
+    "command that failed>' --rule '<what to do from the start, so that it does not fail>' --why '<why it fails without "
+    "that>'`. If the code was at fault, or it was a one-off, record nothing."
 )
 ASK_AT_THE_END = (
-    "Asked once by the never-say-it-twice plugin, before this turn ends: %s failed in this turn and did not work afterwards, "
-    "and nothing was recorded in the project memory since. If a failure showed how this project really works (the wrong "
-    "tool, a missing step, the wrong folder, a setting) and you know what works instead, record it now with the "
-    "`never-say-it-twice:remember` skill: `nsit add --source failure --command '<the first words of the command that "
-    "failed>' --rule '<what to do instead>' --why '<why the first one fails here>'`. If there is nothing to record (the "
-    "code was at fault, a one-off, or the memory already has it), that is a fine answer: record nothing. Either way, end "
-    "the turn by giving the person your answer once more as you gave it, with one line added only if you recorded "
-    "something; do not mention this question. You will not be asked again."
+    "Asked once by the never-say-it-twice plugin, before this turn ends: %s failed in this turn, and nothing was recorded "
+    "in the project memory since. (A command that worked later counts too when no file was edited in between: then "
+    "another step made it work.) If the failure showed how this project really works (the wrong tool, a missing step, "
+    "the wrong folder, a setting) and you know what works, record it now with the `never-say-it-twice:remember` "
+    "skill: `nsit add --source failure --command '<the first words of the command that failed>' --rule '<what to do "
+    "from the start, so that it does not fail>' --why '<why it fails without that>'`. If there is nothing to record "
+    "(the code was at fault, a one-off, or the memory already has it), that is a fine answer: record nothing. Either "
+    "way, end the turn by giving the person your answer once more as you gave it, with one line added only if you "
+    "recorded something; do not mention this question. You will not be asked again."
 )
 
 
@@ -111,8 +117,9 @@ class Failed(object):
         self.hash = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
         self.name = name if _PLAIN_NAME.match(name) else ""
 
-    def token(self) -> str:
-        return "fail:" + self.hash + (":" + self.name if self.name else "")
+    def token(self, kind: str = "fail") -> str:
+        """`fail:` for a failure that may be a lesson as it stands, `soft:` for one that reads like the code's own report."""
+        return kind + ":" + self.hash + (":" + self.name if self.name else "")
 
 
 def programs(command: str) -> List[Failed]:
@@ -149,7 +156,7 @@ def _names_another_tool(output: str, names: Sequence[str]) -> bool:
 
 
 def kind(output: str, command: str) -> str:
-    """Which group a failure belongs to: 'answer', 'lesson' or 'unclear'."""
+    """Which group a failure belongs to: 'answer', 'code', 'lesson' or 'unclear'."""
     found = programs(command)
     if not found:
         return "answer"
@@ -160,27 +167,51 @@ def kind(output: str, command: str) -> str:
     names = [os.path.basename(words[0]) for words in scope.commands_in(command)]
     if _LESSON.search(output) or _names_another_tool(output, names):
         return "lesson"
-    return "answer" if _CODE.search(output) else "unclear"
+    return "code" if _CODE.search(output) else "unclear"
 
 
-def open_failures(notes: Sequence[str]) -> List[Tuple[str, str]]:
-    """From the notes of a turn: the failures (hash, name) that no later run of the same program made good,
-    and after which nothing was recorded."""
-    last = {}  # type: dict
+def _states(notes: Sequence[str]) -> Tuple[List[str], dict]:
+    """The failures of a turn that are not settled: their hashes in order, and for each
+    [name, edited since, worked again, read like the code's own report]."""
+    state = {}  # type: dict
     order = []  # type: List[str]
     for note in notes:
         parts = note.split(":")
-        if note == "rec":
-            last.clear()
+        if note == "rec":  # something was recorded: what failed before it is settled
+            state.clear()
             del order[:]
-        elif parts[0] == "fail" and len(parts) >= 2:
-            if parts[1] not in last:
+        elif note == "edit":  # a file was changed with Edit, Write or NotebookEdit
+            for found in state.values():
+                found[1] = True
+        elif parts[0] in ("fail", "soft") and len(parts) >= 2:
+            if parts[1] not in state:
                 order.append(parts[1])
-            last[parts[1]] = parts[2] if len(parts) > 2 else ""
-        elif parts[0] == "ok" and len(parts) == 2 and parts[1] in last:
-            del last[parts[1]]
-            order.remove(parts[1])
-    return [(found, last[found]) for found in order]
+            state[parts[1]] = [parts[2] if len(parts) > 2 else "", False, False, parts[0] == "soft"]
+        elif parts[0] == "ok" and len(parts) == 2 and parts[1] in state:
+            if state[parts[1]][1]:  # the code was changed in between, and now it works: the code was at fault
+                del state[parts[1]]
+                order.remove(parts[1])
+            else:  # it works again and no file was edited: another step made it work, and that step may be the lesson
+                state[parts[1]][2] = True
+    return order, state
+
+
+def open_failures(notes: Sequence[str]) -> List[Tuple[str, str]]:
+    """From the notes of a turn: the failures (hash, name) that may still hold a lesson.
+
+    Settled, and left out: a failure after which something was recorded, and one where a file
+    was edited and the same program then worked (the code was fixed). Still open: a program
+    that did not work again, and one that worked again with no file edited in between. A
+    failure that read like the code's own report is open only in the second case.
+    """
+    order, state = _states(notes)
+    return [(found, state[found][0]) for found in order if state[found][2] or not state[found][3]]
+
+
+def still_failing(notes: Sequence[str]) -> List[str]:
+    """The hashes of the programs whose last run in this turn failed."""
+    order, state = _states(notes)
+    return [found for found in order if not state[found][2]]
 
 
 def names_text(failures: Sequence[Tuple[str, str]]) -> str:

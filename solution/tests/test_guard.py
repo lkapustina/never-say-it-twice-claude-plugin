@@ -45,7 +45,8 @@ class GuardCase(HookCase):
         return answer["permissionDecisionReason"]
 
     def block(self, entry_id=GEN):
-        code, _out, err = self.nsit("update", entry_id, "--block")
+        """The person said it was broken again: counted, and blocked at once."""
+        code, _out, err = self.nsit("update", entry_id, "--broken")
         self.assertEqual(code, 0, err)
 
 

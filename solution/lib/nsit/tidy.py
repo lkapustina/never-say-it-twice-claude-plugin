@@ -79,7 +79,7 @@ def look(files: instructions.Files, entries: Sequence[Entry], today: str, second
                         taken.add(found.line.place)
                         notes.append(Note("subject", "`%s` is on the subject of entry `%s`; check that the two agree: \"%s\"" % (found.line.place, entry.id, found.line.quoted())))
         if time.monotonic() <= deadline:
-            for one, other in files.twice():
+            for one, other in files.twice(wide):
                 if one.place not in taken and other.place not in taken:
                     notes.append(Note("twice", "`%s` and `%s` say the same thing: \"%s\"" % (one.place, other.place, one.quoted())))
         for name, count in files.over_budget():
@@ -98,5 +98,6 @@ HOW = (
     "The project's instructions are in two places, this memory and the instruction files, and must not say two "
     "different things, or one thing twice. For each line above: read it, then remove or shorten the line in the file "
     "with the Edit tool, or change the entry (`nsit update`, `supersede`, `retire`), whichever keeps the instruction "
-    "in one place and true. Leave alone what turns out to be about something else. Tell the person in one line per change."
+    "in one place and true. Leave alone what turns out to be about something else. An entry that has not come up for a "
+    "month is a candidate only: propose retiring it, and do it when the person agrees. Tell the person in one line per change."
 )

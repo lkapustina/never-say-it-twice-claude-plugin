@@ -36,7 +36,7 @@ import os
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import approve, dedupe, scope, secretscan, shown
+from . import approve, dedupe, scope, secretscan, shown, usage
 from .session_start import line
 from .shown import Shown, Turn
 from .store import Entry, Store
@@ -251,9 +251,9 @@ def _own_files(changed: Sequence[Tuple[str, bool]], root: str, env: dict, blocke
 
 
 def _only_turns_the_block_on(words: Sequence[str]) -> bool:
-    """`nsit update <id> --block` and nothing more: that makes a rule stricter, which nobody has to allow."""
-    options = [word for word in words[1:] if word.startswith("-")]
-    return options == ["--block"]
+    """`nsit update <id> --block` (or `--broken`, with or without `--block-why`) and nothing more: that makes a rule stricter, which nobody has to allow."""
+    options = [word.split("=", 1)[0] for word in words[1:] if word.startswith("-")]
+    return bool(options) and all(option in ("--block", "--broken", "--block-why") for option in options) and ("--block" in options or "--broken" in options)
 
 
 def _lifts(command: str, cwd: str, root: str, granted: Set[str], in_the_way: Sequence[Entry]) -> List[List[str]]:
@@ -368,6 +368,7 @@ def for_tool(tool: str, tool_input: dict, cwd: str, call: dict, env: dict, root:
     denied = [entry for entry in hits if entry.blocked and entry.id not in passes]
     if denied:
         mine.add(["denied:" + entry.id for entry in denied])
+        usage.record(env, root, [entry.id for entry in denied if entry.id not in given.ids()])
         given.add([entry.id for entry in denied])
         return _deny("\n\n".join(blocked_text(entry, what, known) for entry in denied))
     context = [PASSED % entry.id for entry in hits if entry.blocked]
@@ -383,6 +384,7 @@ def for_tool(tool: str, tool_input: dict, cwd: str, call: dict, env: dict, root:
         new = [entry for entry in watched if entry.id not in reminded]
         if new:
             if held.add([entry.id for entry in new]):
+                usage.record(env, root, [entry.id for entry in new if entry.id not in given.ids()])
                 given.add([entry.id for entry in new])
                 texts = []
                 for words, some in (

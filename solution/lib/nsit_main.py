@@ -3,7 +3,7 @@
     nsit_main.py cli <arguments>    the write command (bin/nsit)
     nsit_main.py hook <name>        a hook (hooks/run.sh)
 
-Both wrappers first make sure python3 is 3.8 or newer, and run this file with `python3 -I -B`,
+Both wrappers first find a Python that is 3.8 or newer, and run this file with `-I -B`,
 so nothing from the project's folder or the user's environment is imported.
 """
 import os

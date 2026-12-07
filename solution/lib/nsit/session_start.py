@@ -62,6 +62,10 @@ UNTIDY = (
     "the file with the Edit tool, or change the entry with `nsit`; leave what is about something else. Tell the person "
     "in one line per change."
 )
+IDLE = (
+    "- %d scoped %s not come up for a month or more. `nsit tidy` lists them. Propose to the person which could be "
+    "retired; retire none on your own."
+)
 MOST_NOTES = 6  # of each kind; the rest are counted
 MOST_STALE = 10
 MOST_UNTIDY = 5
@@ -72,6 +76,8 @@ KEEPING = (
     "what, why, who, where it applies and until when. A request that is only about the task at hand is not an entry, "
     "even when it says \"always\" or \"never\". When a command failed because of how this project works and you "
     "found what works, record that too. When the person says a rule was broken again, turn that rule's block on. "
+    "Run every `nsit` command as one Bash call on its own, with nothing chained before or after it (`&&`, `;`, a "
+    "pipe): only then is it let through. "
     "When an entry stops being true, change or end it with the same skill; an entry marked BLOCKED is changed only "
     "when the person asks for it. Entries live only in the store: do not copy them into CLAUDE.md. When `nsit` shows "
     "you lines of CLAUDE.md on the subject of an entry, do what it says about them: the project must not say one "
@@ -137,6 +143,7 @@ def render(
     outdated: Sequence[Tuple[Entry, List[stale.Finding]]] = (),
     gone: Sequence[Tuple[str, stale.Finding]] = (),
     untidy: Sequence[str] = (),
+    idle: int = 0,
 ) -> str:
     """The text Claude gets: the active entries, rules for everywhere before scoped ones, blocked and newest first.
 
@@ -168,6 +175,8 @@ def render(
     if untidy:
         more = ["  - and %d more: `nsit tidy` lists them all" % (len(untidy) - MOST_UNTIDY)] if len(untidy) > MOST_UNTIDY else []
         notes.append("\n".join([UNTIDY] + ["  - " + text for text in untidy[:MOST_UNTIDY]] + more))
+    if idle:
+        notes.append(IDLE % (idle, "entry has" if idle == 1 else "entries have"))
     done = _counted(
         ['- "%s" Ended because %s. (%s, %s; id: %s)' % (item.entry.rule, item.reason, item.entry.who, item.entry.when, item.entry.id) for item in ended if not item.problem]
     )
@@ -226,6 +235,9 @@ def _pass_on_root(env: dict, root: str) -> None:
     if not path:
         return
     text = "export NSIT_PROJECT_DIR=%s\n" % shlex.quote(root)
+    data = env.get("CLAUDE_PLUGIN_DATA")
+    if isinstance(data, str) and os.path.isabs(data):  # where `nsit tidy` finds how often an entry came up
+        text += "export NSIT_PLUGIN_DATA=%s\n" % shlex.quote(data)
     try:
         existing = ""
         if os.path.exists(path):
@@ -295,7 +307,21 @@ def run(stdin_text: str, env: dict, out, today: Optional[str] = None) -> int:
         untidy += [note.text for note in tidy.look(files, listed + clean, day) if note.kind != "alike" and note.text.split("`")[1] not in spoken]
     except Exception:
         pass
-    out.write(render(listed, unreadable, withheld, ended=ended, outdated=outdated, gone=gone, untidy=untidy) + "\n")
+    idle = 0
+    try:  # scoped entries that have not come up for a long time
+        from . import usage
+
+        day = today or datetime.date.today().isoformat()
+        usage.begin(env, root, day)
+        idle = len(usage.idle(usage.read(env, root), listed, day))
+    except Exception:
+        pass
+    text = render(listed, unreadable, withheld, ended=ended, outdated=outdated, gone=gone, untidy=untidy, idle=idle)
+    out.write(text + "\n")
     _pass_on_root(env, root)
     _start_again(given, env)
+    try:  # which entries this session has in front of it from the start: recall.py does not hold a command back for those
+        shown.Shown(env, given.get("session_id"), kind="index").put([entry.id for entry in listed if "id: %s)" % entry.id in text])
+    except Exception:
+        pass
     return 0

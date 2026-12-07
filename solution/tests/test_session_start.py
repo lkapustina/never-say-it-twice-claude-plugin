@@ -121,6 +121,10 @@ class IndexTest(SessionStartCase):
         self.assertIn(" BLOCKED: changing `src/module-045/**` is denied by the plugin. (id: entry-045)", text)
         self.assertLess(text.index("id: entry-045"), text.index("id: entry-049"))
 
+    def test_it_says_how_nsit_has_to_be_run(self):
+        text = self.start()
+        self.assertIn("Run every `nsit` command as one Bash call on its own, with nothing chained before or after it (`&&`, `;`, a pipe): only then is it let through.", text)
+
     def test_newest_first(self):
         self.store.save(Entry(id="old", rule="Old rule.", why="W.", who="A", when="2026-01-01", source="chat"))
         self.store.save(Entry(id="new", rule="New rule.", why="W.", who="A", when="2026-12-01", source="chat"))

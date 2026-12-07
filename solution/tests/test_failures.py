@@ -24,14 +24,14 @@ class KindTest(unittest.TestCase):
         ("docker compose up -d", 1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.", "lesson"),
         ("./scripts/deploy.sh staging", 1, "DEPLOY_ENV must be set", "lesson"),
         ("pytest --fast", 4, "ERROR: usage: pytest [options]\npytest: error: unrecognized arguments: --fast", "lesson"),
-        # the code's own report: no lesson
-        ("npm test", 1, " Tests: 2 failed, 10 passed", "answer"),
-        ("pytest -q", 1, "FAILED tests/test_a.py::test_x - AssertionError: assert 1 == 2\n1 failed, 3 passed", "answer"),
-        ("python app.py", 1, 'Traceback (most recent call last):\n  File "app.py", line 3\nValueError: bad', "answer"),
-        ("cd web && tsc --noEmit", 2, "src/a.ts(3,5): error TS2322: Type 'string' is not assignable", "answer"),
-        ("cargo build", 101, "error[E0308]: mismatched types", "answer"),
-        ("go test ./...", 1, "--- FAIL: TestX (0.00s)\nFAIL", "answer"),
-        ("gcc main.c", 1, "main.c:3:5: error: expected ';'", "answer"),
+        # the code's own report: no lesson as it stands
+        ("npm test", 1, " Tests: 2 failed, 10 passed", "code"),
+        ("pytest -q", 1, "FAILED tests/test_a.py::test_x - AssertionError: assert 1 == 2\n1 failed, 3 passed", "code"),
+        ("python app.py", 1, 'Traceback (most recent call last):\n  File "app.py", line 3\nValueError: bad', "code"),
+        ("cd web && tsc --noEmit", 2, "src/a.ts(3,5): error TS2322: Type 'string' is not assignable", "code"),
+        ("cargo build", 101, "error[E0308]: mismatched types", "code"),
+        ("go test ./...", 1, "--- FAIL: TestX (0.00s)\nFAIL", "code"),
+        ("gcc main.c", 1, "main.c:3:5: error: expected ';'", "code"),
         # the exit code is an answer
         ("grep -r foo src", 1, "", "answer"),
         ("ls /nope", 2, "ls: cannot access '/nope': No such file or directory", "answer"),
@@ -67,11 +67,22 @@ class KindTest(unittest.TestCase):
         self.assertEqual(failures.programs("npm test")[0].token()[-4:], ":npm")
 
     def test_which_failures_of_a_turn_are_still_open(self):
-        notes = ["fail:aaaa:npm", "fail:bbbb", "ok:aaaa", "fail:cccc:make", "fail:cccc:make"]
-        self.assertEqual(failures.open_failures(notes), [("bbbb", ""), ("cccc", "make")])
+        notes = ["fail:aaaa:npm", "fail:bbbb", "edit", "ok:aaaa", "fail:cccc:make", "fail:cccc:make"]
+        self.assertEqual(failures.open_failures(notes), [("bbbb", ""), ("cccc", "make")])  # aaaa: a file was edited, then it worked
+        self.assertEqual(failures.still_failing(notes), ["bbbb", "cccc"])
         self.assertEqual(failures.open_failures(notes + ["rec"]), [])
         self.assertEqual(failures.open_failures(notes + ["rec", "fail:dddd:tox"]), [("dddd", "tox")])
-        self.assertEqual(failures.open_failures(["ok:aaaa", "asked", "grant:some-entry"]), [])
+        self.assertEqual(failures.open_failures(["ok:aaaa", "asked", "edit", "grant:some-entry"]), [])
+        # It worked again and no file was edited in between: something else made it work. Still open, no longer failing.
+        self.assertEqual(failures.open_failures(["fail:aaaa:make", "ok:bbbb", "ok:aaaa"]), [("aaaa", "make")])
+        self.assertEqual(failures.still_failing(["fail:aaaa:make", "ok:bbbb", "ok:aaaa"]), [])
+        self.assertEqual(failures.open_failures(["fail:aaaa:make", "ok:aaaa", "edit"]), [("aaaa", "make")])  # an edit after it worked changes nothing
+        self.assertEqual(failures.open_failures(["fail:aaaa:make", "edit", "fail:aaaa:make", "edit", "ok:aaaa"]), [])
+        # A failure that read like the code's own report counts only once it worked again with no file edited.
+        self.assertEqual(failures.open_failures(["soft:aaaa:make"]), [])
+        self.assertEqual(failures.still_failing(["soft:aaaa:make"]), ["aaaa"])
+        self.assertEqual(failures.open_failures(["soft:aaaa:make", "edit", "ok:aaaa"]), [])
+        self.assertEqual(failures.open_failures(["soft:aaaa:make", "ok:aaaa"]), [("aaaa", "make")])
         self.assertEqual(failures.names_text([("a", "npm")]), "`npm`")
         self.assertEqual(failures.names_text([("a", "npm"), ("b", "make")]), "`npm` and `make`")
         self.assertEqual(failures.names_text([("a", "npm"), ("b", "")]), "`npm` and 1 other command")
@@ -94,8 +105,11 @@ class AskTest(HookCase):
         self.assertEqual(self.failed("npm test", "Tests: 2 failed, 10 passed"), "")
         self.assertEqual(self.failed("grep -r TODO src"), "")
         self.assertEqual(self.failed("pytest -q", "1 failed, 3 passed"), "")
-        self.assertEqual(self.stops(), "")
+        self.assertEqual(self.stops(), "")  # the tests still fail: that is the code's business, not a lesson
         self.assertNotIn("fail:", "".join(self.session_files().values()))
+        self.after("Edit", file_path=self.path("src/app.py"), old_string="a", new_string="b")
+        self.worked("npm test")  # fixed
+        self.assertEqual(self.stops(), "")
 
     def test_an_unclear_failure_is_asked_about_once_when_the_turn_ends(self):
         self.says("Build it.")
@@ -123,16 +137,47 @@ class AskTest(HookCase):
         self.worked("pnpm test")  # another program working does not settle it
         self.assertEqual(self.stops(), failures.ASK_AT_THE_END % "`npm`")
 
-    def test_the_same_program_working_later_settles_it(self):
+    def test_a_fixed_bug_settles_it(self):
         self.says("Fix the build.")
         self.failed("make build", "Error 1", code=2)
         self.failed("./run-all.sh", "")
-        self.worked("cd . && make build")
-        self.assertEqual(self.stops(), failures.ASK_AT_THE_END % "1 command")
+        self.after("Edit", file_path=self.path("src/app.c"), old_string="a", new_string="b")  # the code was changed ...
+        self.worked("cd . && make build")  # ... and now it builds
+        self.assertEqual(self.stops(), failures.ASK_AT_THE_END % "1 command")  # the script never worked again
         self.says("And again.")
         self.failed("make build", "Error 1", code=2)
+        self.after("Write", file_path=self.path("src/new.c"), content="x")
+        self.failed("make build", "Error 1", code=2)
+        self.after("Edit", file_path=self.path("src/new.c"), old_string="a", new_string="b")
         self.worked("make build")
         self.assertEqual(self.stops(), "")
+
+    def test_a_program_that_worked_again_without_a_change_to_the_code_is_asked_about(self):
+        # `make test` fails, `make setup` is run, `make test` passes: no file was edited, so it was not the code.
+        self.says("Run the tests.")
+        self.assertEqual(self.failed("make test", "RuntimeError: the test database is missing", code=2), "")
+        self.worked("make setup")
+        self.worked("make test")
+        asked = self.stops()
+        self.assertEqual(asked, failures.ASK_AT_THE_END % "`make`")
+        self.assertIn("A command that worked later counts too when no file was edited in between", asked)
+        self.assertIn("--rule '<what to do from the start, so that it does not fail>'", asked)
+        self.assertEqual(self.stops(), "")  # once
+        # The same turn with the lesson recorded: nothing is asked.
+        self.says("Run the tests again.")
+        self.failed("make test", "RuntimeError: the test database is missing", code=2)
+        self.worked("make setup")
+        self.worked("make test")
+        self.worked("nsit add --source failure --command 'make test' --rule 'Run make setup once before make test.' --why 'The test database is made by it.'")
+        self.assertEqual(self.stops(), "")
+
+    def test_reading_a_file_or_a_subagents_edit_is_no_change_to_the_code(self):
+        self.says("Run the tests.")
+        self.failed("make test", "boom", code=2)
+        self.after("Read", file_path=self.path("Makefile"))
+        self.after("Edit", file_path=self.path("src/app.c"), old_string="a", new_string="b", agent_id="agent-7")
+        self.worked("make test")
+        self.assertEqual(self.stops(), failures.ASK_AT_THE_END % "`make`")
 
     def test_recording_something_settles_what_failed_before_it(self):
         self.says("Run the tests.")
@@ -174,13 +219,15 @@ class AskTest(HookCase):
         self.worked("nsit add --source failure --command 'npm test' --rule '...' --why '...'")
         self.assertEqual(self.stops(), "")
         self.assertIn('source: "failure"\n', self.read("run-tests-pnpm-test-never-npm"))
-        # Session two starts with the lesson, and npm test is held back before it runs.
+        text = self.read("run-tests-pnpm-test-never-npm")
+        self.assertIn('who: "nobody: learned from a failed command"\n', text)  # nobody decided it
+        # Session two starts with the lesson in front of Claude. Should it run npm test all the same, the lesson comes with the result.
         self.session = "the-next-session"
         self.assertIn("- [commands: npm test] " + rule, self.starts())
-        held = self.before("Bash", command="npm test")
-        self.assertEqual(held["permissionDecision"], "deny")
-        self.assertIn(rule, held["permissionDecisionReason"])
         self.assertEqual(self.before("Bash", command="pnpm test"), {})
+        again = self.before("Bash", command="npm test")
+        self.assertNotIn("permissionDecision", again)  # not a denied call: the session was given the lesson a moment ago
+        self.assertIn(rule, again["additionalContext"])
 
     def test_nothing_of_the_command_line_or_of_its_output_is_kept(self):
         key = fake("sk-", "live-", "0123456789abcdefghij")
@@ -196,7 +243,7 @@ class AskTest(HookCase):
             self.assertNotIn(word, text, word)
         for name, content in kept.items():
             for line in content.splitlines():
-                self.assertRegex(line, r"^(turn:[0-9a-z_-]+|fail:[0-9a-f]{16}(:[a-z-]+[0-9]{0,2})?|ok:[0-9a-f]{16}|rec|asked|[0-9a-f]{16})$", name)
+                self.assertRegex(line, r"^(turn:[0-9a-z_-]+|(fail|soft):[0-9a-f]{16}(:[a-z-]+[0-9]{0,2})?|ok:[0-9a-f]{16}|edit|rec|asked|[0-9a-f]{16})$", name)
         self.assertEqual(self.files(), [])  # and nothing at all in the project's memory
 
     def test_a_subagent_gets_the_note_and_the_main_conversation_no_question_about_it(self):

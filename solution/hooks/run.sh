@@ -1,9 +1,10 @@
 #!/bin/sh
 # Starts one hook of this plugin:   run.sh <hook-name>     (the hook's JSON input is on stdin)
 #
-# The hooks are written in Python. This wrapper makes sure a session still works when python3
-# (3.8 or newer) is missing: session-start then prints the stored entries with plain shell,
-# and every other hook does nothing. A hook started here never fails the session.
+# The hooks are written in Python. This wrapper makes sure a session still works when Python
+# 3.8 or newer is missing (python3, or else python): session-start then prints the stored
+# entries with plain shell, and every other hook does nothing. A hook started here never fails
+# the session.
 
 here=$(cd "$(dirname "$0")" && pwd) || exit 0
 root=$(dirname "$here")
@@ -46,7 +47,7 @@ find_entries() {
 session_start_plain() {
   echo "# Project memory (never-say-it-twice)"
   echo
-  echo "python3 (3.8 or newer) was not found on this machine, so the plugin's nsit command and its checks are off in this session."
+  echo "Python 3.8 or newer was not found on this machine (looked for python3 and python), so the plugin's nsit command and its checks are off in this session."
   if entries=$(find_entries); then
     echo "These are the active entries, as stored in .never-say-it-twice/entries/ (one file each). Follow them; each says where it applies and until when."
     echo

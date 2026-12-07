@@ -200,8 +200,9 @@ class Files(object):
         found.sort(key=lambda item: order[item.near])
         return found
 
-    def twice(self) -> List[Tuple[Line, Line]]:
-        """Pairs of lines that say the same thing in these files."""
+    def twice(self, wide: bool = False) -> List[Tuple[Line, Line]]:
+        """Pairs of lines that say the same thing in these files. With `wide`, also in other words (nearly the same ones)."""
+        near = ("same", "alike") if wide else ("same",)
         pairs = []  # type: List[Tuple[Line, Line]]
         taken = set()
         for first in range(len(self.lines)):
@@ -212,7 +213,7 @@ class Files(object):
                 other = self.lines[second]
                 if second in taken or len(other.words) < 3 or one.negative != other.negative:
                     continue
-                if one.plain == other.plain or self.near(one.words, one.negative, other) == "same":
+                if one.plain == other.plain or self.near(one.words, one.negative, other) in near:
                     pairs.append((one, other))
                     taken.add(second)
         return pairs

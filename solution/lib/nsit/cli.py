@@ -19,15 +19,17 @@ asked for it. In the person's own terminal nothing stands in the way.
 import argparse
 import datetime
 import os
+import re
 import subprocess
 import sys
 from typing import List, Optional, Sequence, Tuple
 
-from . import dedupe, gitlocal, instructions, secretscan, stale, tidy, until
-from .scope import path_regex
+from . import dedupe, gitlocal, instructions, secretscan, stale, tidy, until, usage
+from .scope import path_matches, path_parts, path_regex, static_prefix
 from .store import ID_RE, Entry, Store, clean, find_root, is_date, parse_check, slug, validate
 
 OK, FAILED, USAGE, DUPLICATE, SECRET, MISSING = 0, 1, 2, 3, 4, 5
+NOBODY = "nobody: learned from a failed command"  # who decided a lesson that nobody decided
 
 EPILOG = """\
 exit codes: 0 saved, 2 the command or the entry is not right, 3 refused as a duplicate,
@@ -43,7 +45,7 @@ examples:
            --command 'npm test' --source failure
   nsit add --rule 'Never edit generated/ by hand; change the schema and run make gen.' --why 'The files are overwritten.' \\
            --breaks-path 'generated/**' --instead 'Run make gen.'
-  nsit update no-push-main --breaks-command 'git push * main' --block
+  nsit update no-push-main --breaks-command 'git push * main' --broken
   nsit supersede run-tests-pnpm-test-never-npm --rule '...' --why '...'
   nsit retire leave-pricing-page-alone --why 'The redesign branch was merged.'
   nsit unblock no-push-main --why 'Ada: the branch protection does this now.'
@@ -106,7 +108,7 @@ class Run(object):
 def _content_options(parser: argparse.ArgumentParser, new: bool) -> None:
     parser.add_argument("--rule", required=new, help="the instruction, in one sentence")
     parser.add_argument("--why", required=new, help="the reason behind it")
-    parser.add_argument("--who", help="who decided it (default: the git user name)")
+    parser.add_argument("--who", help="who decided it (default: the git user name; with --source failure, that nobody did)")
     parser.add_argument("--when", metavar="YYYY-MM-DD", help="when it was decided (default: today)")
     parser.add_argument("--path", action="append", default=[], metavar="GLOB", help="files it applies to, like 'src/billing/**' (can repeat)")
     parser.add_argument("--command", action="append", default=[], metavar="TEXT", help="a shell command it applies to, like 'npm test' (can repeat)")
@@ -120,7 +122,9 @@ def _content_options(parser: argparse.ArgumentParser, new: bool) -> None:
     parser.add_argument("--breaks-command", action="append", default=[], metavar="TEXT", help="a command that breaks the rule when it runs, like 'npm install*' or 'git push * main' (can repeat)")
     parser.add_argument("--breaks-path", action="append", default=[], metavar="GLOB", help="files that break the rule when they are changed, like 'generated/**' (can repeat)")
     parser.add_argument("--instead", metavar="TEXT", help="what to do instead of the action that breaks the rule")
-    parser.add_argument("--block", action="store_true", help="the rule was broken again: from now on the plugin denies the actions that break it")
+    parser.add_argument("--block", action="store_true", help="from now on the plugin denies the actions that break the rule")
+    parser.add_argument("--broken", action="store_true", help="the rule was broken (again): count that on the entry, and turn the block on")
+    parser.add_argument("--block-why", metavar="TEXT", help="why the block is on, and who asked for it")
     if not new or new == "supersede":
         parser.add_argument("--no-breaks", action="store_true", help="the entry no longer names actions that break it; its block goes with them")
     parser.add_argument("--source", help="where it came from: chat (default), correction, failure, or a file")
@@ -195,6 +199,10 @@ def _scope(args: argparse.Namespace) -> Optional[Tuple[List[str], List[str], Lis
     return None
 
 
+BROKEN_AGAIN = "The person said the rule was broken again."
+ASKED_FOR = "Turned on with --block, without a counted breach."
+
+
 def _breaks(args: argparse.Namespace) -> Optional[Tuple[List[str], List[str]]]:
     """The actions that break the entry, as (commands, paths). None when the command line names none."""
     commands, paths = _unique(args.breaks_command), _unique(args.breaks_path)
@@ -212,8 +220,8 @@ def _apply_breaks(args: argparse.Namespace, run: Run, entry: Entry) -> bool:
     changed = False
     breaks = _breaks(args)
     if getattr(args, "no_breaks", False):
-        if breaks or args.block:
-            raise Stop(USAGE, "--no-breaks cannot go together with --breaks-command, --breaks-path or --block")
+        if breaks or args.block or args.broken:
+            raise Stop(USAGE, "--no-breaks cannot go together with --breaks-command, --breaks-path, --block or --broken")
         entry.breaks_commands, entry.breaks_paths = [], []
         entry.block = entry.block_since = entry.block_why = ""
         changed = True
@@ -223,13 +231,20 @@ def _apply_breaks(args: argparse.Namespace, run: Run, entry: Entry) -> bool:
     if args.instead is not None:
         entry.instead = clean(args.instead)
         changed = True
-    if args.block:
+    if args.block_why is not None and not (args.block or args.broken or entry.block == "on"):
+        raise Stop(USAGE, "--block-why goes with --block or --broken, or with an entry whose block is on")
+    if args.block or args.broken:
         if not entry.guarded:
-            raise Stop(USAGE, "--block needs the action that breaks the rule: add --breaks-command '...' or --breaks-path '...'")
+            raise Stop(USAGE, "a block needs the action that breaks the rule: add --breaks-command '...' or --breaks-path '...'")
         if entry.block != "on":
             entry.block_since = run.today
-        entry.block, entry.block_why = "on", "The person said the rule was broken again."
-        entry.broken, entry.broken_last = str(entry.times_broken + 1), run.today
+        entry.block = "on"
+        entry.block_why = BROKEN_AGAIN if args.broken else ASKED_FOR
+        if args.broken:  # counted only when it was broken: a block the person just asks for is no breach
+            entry.broken, entry.broken_last = str(entry.times_broken + 1), run.today
+        changed = True
+    if args.block_why is not None:
+        entry.block_why = clean(args.block_why)[:200]
         changed = True
     return changed
 
@@ -442,6 +457,13 @@ def _check_repeats(run: Run, entry: Entry) -> None:
             raise Stop(DUPLICATE, REPEATS % (item.line.place, item.line.quoted(160)))
 
 
+def _who(args: argparse.Namespace, run: Run) -> str:
+    """Who decided it. A lesson from a failure was decided by nobody, unless the command line names someone."""
+    if args.who:
+        return clean(args.who)
+    return NOBODY if clean(args.source or "").lower() == "failure" else clean(run.who())
+
+
 def _add(args: argparse.Namespace, run: Run) -> int:
     scope = _scope(args)
     if scope is None:
@@ -453,7 +475,7 @@ def _add(args: argparse.Namespace, run: Run) -> int:
     entry = Entry(
         rule=clean(args.rule),
         why=clean(args.why),
-        who=clean(args.who or run.who()),
+        who=_who(args, run),
         when=_when(args, run),
         paths=scope[0],
         commands=scope[1],
@@ -483,6 +505,22 @@ def _add(args: argparse.Namespace, run: Run) -> int:
     return OK
 
 
+def _still_named(entry: Entry, left: Sequence[str]) -> List[str]:
+    """Folders or files of paths the entry no longer has, which its rule, reason or "instead" still name."""
+    found = []  # type: List[str]
+    text = " ".join((entry.rule, entry.why, entry.instead))
+    for path in left:
+        _text, anchored, parts = path_parts(path)
+        plain = static_prefix("/".join(parts)).strip("/")
+        if not plain or (not anchored and len(plain) < 4):
+            continue
+        if path_matches(entry.paths, plain) or any(static_prefix("/".join(path_parts(kept)[2])).startswith(plain + "/") for kept in entry.paths):
+            continue  # the old place is still covered, or a path below it is: the words still fit
+        if re.search(r"(?<![\w./-])%s(?![\w-])" % re.escape(plain), text) and plain not in found:
+            found.append(plain)
+    return found
+
+
 def _update(args: argparse.Namespace, run: Run) -> int:
     entry, entries = _active(run, args.id)
     old_rule = entry.rule
@@ -500,13 +538,17 @@ def _update(args: argparse.Namespace, run: Run) -> int:
         entry.when = _when(args, run)
         changed = True
     scope = _scope(args)
+    left = []  # type: List[str]  # paths the entry had and has no more
     if scope is not None:
+        left = [path for path in entry.paths if path not in scope[0]]
         entry.paths_to_come = _to_come(run, scope[0], entry.paths, entry.paths_to_come)
         entry.paths, entry.commands, entry.tasks = scope
         changed = True
     changed = _apply_breaks(args, run, entry) or changed
     if not changed:
         raise Stop(USAGE, "nothing to change: give at least one of --rule, --why, --who, --when, --until, --source, a scope, or what breaks it")
+    if args.source is not None and args.who is None and clean(args.source).lower() == "failure" and entry.who == clean(run.who()):
+        entry.who = NOBODY  # it was a lesson all along: nobody decided it
     entry.updated = run.today
     _check(run, entry)
     if not dedupe.same(old_rule, entry.rule):
@@ -514,6 +556,11 @@ def _update(args: argparse.Namespace, run: Run) -> int:
     run.store.save(entry)
     run.say("updated %s (%s)" % (entry.id, run.store.relative_path(entry.id)))
     _describe(run, entry, entries)
+    for place in _still_named(entry, left):
+        run.say(
+            "  note: the entry's words still name `%s`, which is no longer among its paths. If they are outdated, put them right: "
+            "nsit update %s --rule '...'" % (place, entry.id)
+        )
     found = _on_subject(run, [entry])
     if found:
         run.say(ON_SUBJECT % _lines_text(found))
@@ -527,7 +574,7 @@ def _supersede(args: argparse.Namespace, run: Run) -> int:
     new = Entry(
         rule=clean(args.rule),
         why=clean(args.why),
-        who=clean(args.who or run.who()),
+        who=_who(args, run),
         when=_when(args, run),
         paths=scope[0],
         commands=scope[1],
@@ -681,6 +728,12 @@ def _tidy(args: argparse.Namespace, run: Run) -> int:
         notes.append("entry `%s` is about paths that match no file any more: %s" % (entry.id, ", ".join(finding.text() for finding in findings[:4])))
     for name in sorted(set(name for name, _finding in gone)):
         notes.append("`%s` names paths that are gone: %s" % (name, ", ".join(finding.text() for source, finding in gone if source == name)))
+    try:  # scoped entries that never come up: candidates, no more
+        known_use = usage.read(run.env, run.store.root)
+        for entry, count, last in usage.idle(known_use, active, run.today):
+            notes.append(usage.said(entry, count, last, known_use.since) + ". A candidate to retire: propose it to the person, they decide")
+    except Exception:
+        pass
     for entry in entries:
         if entry.problems:
             notes.append("entry `%s` has something to fix: %s" % (entry.id, "; ".join(entry.problems)))

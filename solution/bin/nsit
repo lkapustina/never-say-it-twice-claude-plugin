@@ -1,7 +1,7 @@
 #!/bin/sh
 # nsit: the one command that writes this plugin's project memory.
 # Claude Code puts a plugin's bin/ folder on the PATH of the Bash tool, so Claude runs it as `nsit`.
-# The work is done in Python (lib/nsit/cli.py); this wrapper only makes sure python3 is there.
+# The work is done in Python (lib/nsit/cli.py); this wrapper only makes sure a Python 3.8 or newer is there.
 
 here=$(cd "$(dirname "$0")" && pwd) || exit 1
 root=$(dirname "$here")
@@ -11,6 +11,6 @@ if nsit_find_python; then
   exec "$NSIT_PYTHON" -I -B "$root/lib/nsit_main.py" cli "$@"
 fi
 
-echo "nsit: python3 (3.8 or newer) was not found, so this command cannot run." >&2
+echo "nsit: Python 3.8 or newer was not found (looked for python3 and python), so this command cannot run." >&2
 echo "Keep the entry by hand instead: see \"By hand\" in the never-say-it-twice:remember skill." >&2
 exit 127

@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 
 from helpers import SOLUTION, WHY, ProjectCase
@@ -223,7 +224,7 @@ class WithoutPythonTest(WrapperCase):
             code, out, err = self.sh(RUN, "session-start", python=False, shell=shell)
             self.assertEqual((code, err), (0, ""))
             self.assertTrue(out.startswith("# Project memory (never-say-it-twice)\n"))
-            self.assertIn("python3 (3.8 or newer) was not found", out)
+            self.assertIn("Python 3.8 or newer was not found", out)
             self.assertIn('- use-pnpm-not-npm\n  rule: "Use pnpm, not npm."\n  why: "The lockfile is pnpm\'s."\n', out)
             self.assertIn('  applies: scoped\n  commands: ["npm install"]\n', out)
             self.assertNotIn("freeze-api", out)  # retired
@@ -268,7 +269,7 @@ class WithoutPythonTest(WrapperCase):
     def test_the_write_command_says_what_to_do_instead(self):
         code, out, err = self.sh(NSIT, "add", "--rule", "Use pnpm.", "--why", WHY, "--everywhere", python=False)
         self.assertEqual((code, out), (127, ""))
-        self.assertIn("python3 (3.8 or newer) was not found", err)
+        self.assertIn("Python 3.8 or newer was not found", err)
         self.assertIn('"By hand" in the never-say-it-twice:remember skill', err)
         self.assertEqual(self.files(), [])
 
@@ -279,8 +280,34 @@ class WithoutPythonTest(WrapperCase):
         os.chmod(old, 0o755)
         code, out, _err = self.sh(RUN, "session-start", python=False)
         self.assertEqual(code, 0)
-        self.assertIn("python3 (3.8 or newer) was not found", out)
+        self.assertIn("Python 3.8 or newer was not found", out)
         self.assertEqual(self.sh(NSIT, "list", python=False)[0], 127)
+
+    def test_a_python_that_is_called_python_will_do(self):
+        os.symlink(sys.executable, os.path.join(self.bare, "python"))  # no python3 on the PATH, but a `python` that is new enough
+        code, out, err = self.sh(NSIT, "add", "--rule", "Use pnpm.", "--why", WHY, "--everywhere", python=False)
+        self.assertEqual((code, err), (0, ""))
+        code, out, err = self.sh(RUN, "session-start", python=False)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("- Use pnpm. Why: " + WHY, out)
+        self.assertNotIn("was not found", out)
+
+    def test_python3_comes_first_and_an_old_one_is_passed_over(self):
+        def program(name, text):
+            path = os.path.join(self.bare, name)
+            with open(path, "w") as handle:
+                handle.write("#!/bin/sh\n" + text + "\n")
+            os.chmod(path, 0o755)
+
+        program("python3", "exit 1")  # too old: what the version check gets from it
+        os.symlink(sys.executable, os.path.join(self.bare, "python"))
+        self.assertEqual(self.sh(NSIT, "list", python=False)[0], 0)
+        os.unlink(os.path.join(self.bare, "python"))
+        program("python3", 'exec %s "$@"' % sys.executable)  # a good python3 is taken, and python is not asked
+        program("python", "echo wrong-one; exit 1")
+        code, out, _err = self.sh(NSIT, "list", python=False)
+        self.assertEqual(code, 0)
+        self.assertNotIn("wrong-one", out)
 
     def test_other_hooks_do_nothing(self):
         self.assertEqual(self.sh(RUN, "some-later-hook", python=False), (0, "", ""))

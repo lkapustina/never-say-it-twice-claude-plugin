@@ -1,8 +1,9 @@
 """Stop hook: before a turn ends, ask once whether a failure of this turn is worth recording.
 
-Claude Code runs the Stop hook when Claude is about to end its turn. When commands failed in
-this turn, did not work afterwards, and nothing was recorded since (post_tool_use.py keeps
-those notes), the hook hands Claude one question as `additionalContext`. Claude Code then lets
+Claude Code runs the Stop hook when Claude is about to end its turn. When a command failed in
+this turn and may hold a lesson (it did not work again, or it worked again without a file
+having been edited in between) and nothing was recorded since (post_tool_use.py keeps those
+notes), the hook hands Claude one question as `additionalContext`. Claude Code then lets
 Claude go on, so that it can record the lesson, or end the turn at once with nothing to record.
 
 It asks once per turn and never loops:

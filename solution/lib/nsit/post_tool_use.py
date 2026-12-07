@@ -9,8 +9,9 @@ although it breaks a rule, after the reminder, is counted here, once it has real
 
   after a failure   a failure that reads like a lesson gets a note for Claude, once per program
                     in a session; that one and an unclear one are noted for the turn.
-  after a success   a program that failed earlier in the turn and works now is settled; so is
-                    everything before an `nsit` command that recorded something.
+  after a success   it is noted that a program which failed earlier in the turn works now, that
+                    a file was edited (Edit, Write, NotebookEdit), or that an `nsit` command
+                    recorded something: from these the Stop hook tells a fixed bug from a lesson.
 
 Nothing of the command line or of the output is kept: see failures.py.
 """
@@ -38,7 +39,7 @@ def after_failure(call: dict, env: dict) -> Optional[str]:
     found = failures.programs(command)
     agent = call.get("agent_id")
     if not agent:  # the question at the end of the turn goes to the main conversation only
-        _turn(call, env).add([program.token() for program in found])
+        _turn(call, env).add([program.token("soft" if group == "code" else "fail") for program in found])
     if group != "lesson":
         return None
     asked = Shown(env, call.get("session_id"), agent, kind="fails")
@@ -49,21 +50,29 @@ def after_failure(call: dict, env: dict) -> Optional[str]:
 
 
 def after_success(call: dict, env: dict) -> None:
-    """A program that works now settles its earlier failure in this turn."""
+    """Note what tells a fixed bug from a lesson: a file was edited, a program that failed works now, something was recorded."""
+    if call.get("agent_id"):
+        return
+    tool = call.get("tool_name")
     tool_input = call.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if call.get("tool_name") != "Bash" or not isinstance(command, str) or call.get("agent_id"):
+    if tool not in guard.CHANGE_TOOLS and not (tool == "Bash" and isinstance(command, str)):
         return
     turn = _turn(call, env)
-    waiting = set(found for found, _name in failures.open_failures(turn.read()))
-    if not waiting:
+    notes = turn.read()
+    if not any(note.startswith(("fail:", "soft:")) for note in notes):
+        return
+    if tool in guard.CHANGE_TOOLS:
+        if notes[-1:] != ["edit"]:
+            turn.add(["edit"])
         return
     if any(failures.is_a_write(words) for words in approve.nsit_commands(command)):
         turn.add(["rec"])
         return
-    settled = ["ok:" + program.hash for program in failures.programs(command) if program.hash in waiting]
-    if settled:
-        turn.add(settled)
+    failing = failures.still_failing(notes)
+    works = ["ok:" + program.hash for program in failures.programs(command) if program.hash in failing]
+    if works:
+        turn.add(works)
 
 
 def _broken(call: dict, env: dict) -> Optional[str]:

@@ -194,8 +194,8 @@ UNTIL_DAY = " If it holds until a day, pass that day alone, `--until YYYY-MM-DD`
 TODAY = " Today is %s %s."
 BROKEN_AGAIN = (
     " It reads as if a rule was broken again. If so, name the action that breaks the rule and turn its block on, so that the "
-    "plugin denies that action from now on instead of reminding: `nsit update <id> --breaks-command '...' --block` or "
-    "`--breaks-path '...'` for an entry there is, `nsit add ... --breaks-path '...' --block` when the rule is not an entry yet "
+    "plugin denies that action from now on instead of reminding: `nsit update <id> --breaks-command '...' --broken` or "
+    "`--breaks-path '...'` for an entry there is, `nsit add ... --breaks-path '...' --broken` when the rule is not an entry yet "
     "(also when it is only written in CLAUDE.md)."
 )
 

@@ -142,6 +142,72 @@ class CommandTest(RecallCase):
         self.assertTrue(answer["additionalContext"].startswith(approve.ALONE + "\n\nProject memory"))
 
 
+class GivenLatelyTest(RecallCase):
+    """A command is not held back for an entry this session's index listed a moment ago."""
+
+    def index_file(self):
+        return os.path.join(self.data, "sessions", self.session + ".index.ids")
+
+    def test_an_entry_the_index_listed_comes_as_a_note_with_the_result(self):
+        self.assertIn("Run the tests with pnpm test, never npm test.", self.starts())
+        answer = self.before("Bash", command="npm test")
+        self.assertEqual(sorted(answer), ["additionalContext"])  # no denied call
+        self.assertIn("this entry applies to this command", answer["additionalContext"])
+        self.assertIn("- [commands: npm test] Run the tests with pnpm test, never npm test.", answer["additionalContext"])
+        self.assertEqual(self.before("Bash", command="npm test -- --watch"), {})  # once
+        with open(self.index_file(), encoding="utf-8") as handle:
+            self.assertEqual(sorted(handle.read().split()), sorted(name[:-3] for name in self.files()))
+
+    def test_an_entry_written_after_the_index_is_held_back(self):
+        self.starts()
+        new = self.add("Run the linter with make lint.", "--command", "eslint")
+        reason = self.before("Bash", command="eslint src")["permissionDecisionReason"]
+        self.assertIn("Held back once", reason)
+        self.assertIn(new, reason)
+
+    def test_an_entry_the_index_left_out_for_room_is_held_back(self):
+        self.starts()
+        with open(self.index_file(), "w", encoding="utf-8") as handle:
+            handle.write("some-other-entry\n")  # as when there were more entries than fit
+        self.assertEqual(self.before("Bash", command="npm test")["permissionDecision"], "deny")
+
+    def test_an_index_from_long_ago_no_longer_counts(self):
+        self.starts()
+        long_ago = os.path.getmtime(self.index_file()) - recall.INDEX_MINUTES * 60 - 5
+        os.utime(self.index_file(), (long_ago, long_ago))
+        self.assertEqual(self.before("Bash", command="npm test")["permissionDecision"], "deny")
+        self.assertEqual(self.before("Bash", command="npm test"), {})  # and then, as always, once
+
+    def test_a_new_index_after_a_compaction_counts_again(self):
+        self.starts()
+        long_ago = os.path.getmtime(self.index_file()) - recall.INDEX_MINUTES * 60 - 5
+        os.utime(self.index_file(), (long_ago, long_ago))
+        self.starts("compact")
+        self.assertNotIn("permissionDecision", self.before("Bash", command="npm test"))
+
+    def test_a_subagent_never_saw_the_index(self):
+        self.starts()
+        self.assertEqual(self.before("Bash", command="npm test", agent_id="agent-7")["permissionDecision"], "deny")
+
+    def test_another_session_and_a_session_without_an_index(self):
+        self.starts()
+        self.session = "another-session"
+        self.assertEqual(self.before("Bash", command="npm test")["permissionDecision"], "deny")
+
+    def test_an_entry_that_names_what_breaks_it_is_held_back_as_before(self):
+        self.assertEqual(self.nsit("add", "--id", "no-deploy", "--rule", "Deploy from CI, never by hand.", "--why", "CI signs the build.", "--command", "npm run deploy", "--breaks-command", "npm run deploy*")[0], 0)
+        self.starts()
+        self.assertIn("breaks a rule of this project", self.before("Bash", command="npm run deploy")["permissionDecisionReason"])
+
+    def test_a_file_named_by_the_same_command_still_gets_its_note(self):
+        self.starts()
+        answer = self.before("Bash", command="npm test src/api/users.ts")
+        self.assertNotIn("permissionDecision", answer)
+        self.assertIn("these entries apply to this command", answer["additionalContext"])
+        self.assertIn("pnpm test", answer["additionalContext"])
+        self.assertIn("src/api/**", answer["additionalContext"])
+
+
 class SentTogetherTest(RecallCase):
     """Claude can send several calls in one go; none of their answers has been read when the next is checked."""
 
@@ -302,7 +368,7 @@ class PromptTest(RecallCase):
             text = self.says(message)
             self.assertEqual(text, nudge.RECORD + nudge.BROKEN_AGAIN, message)
             self.assertIn("turn its block on", text)
-            self.assertIn("`nsit update <id> --breaks-command '...' --block`", text)
+            self.assertIn("`nsit update <id> --breaks-command '...' --broken`", text)
             self.assertIn("also when it is only written in CLAUDE.md", text)
             self.assertNotIn("\n", text)
         self.assertEqual(self.says("Never push to main."), nudge.RECORD)

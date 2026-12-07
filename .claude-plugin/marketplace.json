@@ -5,7 +5,7 @@
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Gives Claude a memory of the project: it records what was agreed and why, ends a rule when its time is up, brings each rule back where it applies, learns from failed commands, keeps CLAUDE.md and the memory from saying a thing twice, and blocks an action that keeps breaking a rule."
     }
   ]
 }

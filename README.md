@@ -8,16 +8,16 @@ A Claude Code plugin that gives Claude a memory of the project it works in. What
 |---|---|
 | Remember what was agreed, and why | You say "From now on we squash-merge, Marta decided that yesterday: one commit per change." Claude answers "Kept in the project memory: squash-merge pull requests" and writes one file with the rule, the reason, who and when. The next session starts with it. |
 | Know when a rule stops applying | "Don't touch src/billing until Friday" becomes an entry that holds through Friday. The first session after it starts with "The plugin ended: Leave src/billing alone, its end date has passed." An end can also be a branch that gets merged, a tag, or a file that appears or goes. After `git mv src/api src/http`, an entry for `src/api/**` is marked stale and Claude moves it to the new place. |
-| Apply a rule only where it belongs | A rule for `src/api/**` is one line at the start of a session, and comes in full the first time Claude reads or changes a file there. A rule for `npm test` holds that command back once, with the rule, before it runs. Elsewhere it is not brought up. |
+| Apply a rule only where it belongs | A rule for `src/api/**` is one line at the start of a session, and comes in full the first time Claude reads or changes a file there. A rule for `npm test` comes with that command: as a note with its result, or, when the session could not know the rule yet, held back once before it runs. Elsewhere it is not brought up. |
 | Learn from what went wrong | `npm test` fails because the project uses pnpm, and `pnpm test` works. Claude records that without being told. The next session runs `pnpm test` first. |
 | Keep the instructions clean | `CLAUDE.md` says "Use npm for all installs" and you say "we moved to pnpm". Claude records the new rule and removes the old line from `CLAUDE.md`, and tells you in one line. Ask "clean up the instructions" and `nsit tidy` lists what is said twice or two ways. |
 | Stop a rule being broken again | "You did it again: you edited generated/ by hand." From then on such an edit is denied in every session: "Blocked by the never-say-it-twice plugin", with the rule, the reason and what to do instead. Only you can lift it. |
 
 ## Requirements and install
 
-- Claude Code, on macOS or Linux.
-- `python3`, version 3.8 or newer. Only the standard library is used: nothing to install.
-- Without `python3` a session still works: the stored entries are shown at the start with plain shell, the other hooks do nothing, and the skill tells Claude how to keep entries by hand.
+- Claude Code on macOS, Linux, or Windows through WSL. Plain Windows is not tested.
+- Python 3.8 or newer, as `python3` or `python`. Only the standard library is used: nothing to install.
+- Without Python a session still works: the stored entries are shown at the start with plain shell, the other hooks do nothing, and the skill tells Claude how to keep entries by hand.
 
 Install from this repository as a marketplace, inside Claude Code:
 
@@ -51,6 +51,7 @@ Or try it on a project without installing, with nothing of your own setup loaded
   ```
 
 - **Session notes**: small files in the plugin's data folder that Claude Code provides (`~/.claude/plugins/data/…/sessions/`), or in `$TMPDIR/never-say-it-twice-<user id>/sessions/` when there is none. They hold entry ids, hashes, plain program names and Claude Code's ids of a turn or a tool call: which entry a session was already given, which program failed in this turn. Never a message, a command line or a command's output. Files older than 14 days are removed.
+- **How often an entry came up**: one small file per project in the same data folder (`projects/`), named by a hash of the project's path, with entry ids, days and counts.
 - **Nothing else.** The plugin's own code never writes `CLAUDE.md` or any other file of the project. When a line there is outdated, Claude edits it with its normal Edit tool, like any other change, and tells you.
 
 It never keeps a secret: an entry that looks like it holds a key, a token, a password or a value from an `.env` file is refused before it is written, and an entry file that holds one is not shown to Claude.
@@ -70,12 +71,12 @@ Three parts: hooks, one skill (`never-say-it-twice:remember`, which tells Claude
 
 | Hook | What happens | Time |
 |---|---|---|
-| SessionStart | Ends entries whose day or condition has come. Shows the index of active entries, and under "Needs attention" what is stale, what `CLAUDE.md` repeats, and what could not be loaded. | 120 ms |
-| UserPromptSubmit | Ends entries that are due. Brings up entries for the kind of work the message names. Adds one line when the message reads like a decision or a correction. Notes whether the message asks to lift a block. | 150 ms |
-| PreToolUse (Bash, Read, Edit, Write, NotebookEdit, Grep, Glob) | Lets one plain `nsit` command run. Brings up the entries for this file or command. Holds back or denies an action that breaks a rule. | 120 ms |
-| PostToolUse (Bash, Edit, Write, NotebookEdit) | Counts a broken rule once the action has really run. Notes that a program which failed earlier works now. | 125 ms |
-| PostToolUseFailure (Bash) | When the failure looks like the wrong tool or a missing step, asks Claude to record what works. | 125 ms |
-| Stop | Once per turn, when a command failed, did not work later and nothing was recorded, asks whether there is a lesson. | 90 ms |
+| SessionStart | Ends entries whose day or condition has come. Shows the index of active entries, and under "Needs attention" what is stale, what `CLAUDE.md` repeats, what has not come up for a month, and what could not be loaded. | 125 ms |
+| UserPromptSubmit | Ends entries that are due. Brings up entries for the kind of work the message names. Adds one line when the message reads like a decision or a correction. Notes whether the message asks to lift a block. | 170 ms |
+| PreToolUse (Bash, Read, Edit, Write, NotebookEdit, Grep, Glob) | Lets one plain `nsit` command run. Brings up the entries for this file or command, as a note; a command is held back once only when its entry was not in this session's index in the last 20 minutes. Holds back or denies an action that breaks a rule. | 135 ms |
+| PostToolUse (Bash, Edit, Write, NotebookEdit) | Counts a broken rule once the action has really run. Notes that a program which failed earlier works now. | 135 ms |
+| PostToolUseFailure (Bash) | When the failure looks like the wrong tool or a missing step, asks Claude to record what works. | 135 ms |
+| Stop | Once per turn, when a command failed and nothing was recorded, asks whether there is a lesson. Not when a file was edited and the command then worked: that was the code. | 95 ms |
 
 Times are per call, measured on a Linux laptop with Python 3.12 in a small project. Every hook fails open: on any error the session goes on as if the hook were not there.
 
@@ -84,10 +85,20 @@ The index stays under Claude Code's limit for a hook's output. Up to about 25 en
 ## Permissions
 
 - **`nsit` runs without a prompt** when the Bash call is exactly one `nsit` command: nothing chained or piped, no redirection, nothing for the shell to expand. That is what makes the memory work where nobody can answer a prompt. In any other form it is asked about like any command.
-- **A rule that names what breaks it** (`--breaks-command 'git push * main'`, `--breaks-path 'generated/**'`) is watched. The first time in a session the action is held back once, as a reminder. Done anyway, it is noted on the entry and the block goes on. When you say a rule was broken again, Claude turns the block on at once.
+- **A rule that names what breaks it** (`--breaks-command 'git push * main'`, `--breaks-path 'generated/**'`) is watched. The first time in a session the action is held back once, as a reminder. Done anyway, it is noted on the entry and the block goes on. When you say a rule was broken again, or ask for a block, Claude turns it on at once.
 - **A blocked action is denied** every time, in every session. Claude Code honours a hook's deny in every permission mode. Reading is never denied.
 - **Only you can lift it.** Claude cannot unblock, change or end such an entry, or edit its file, unless your message of that turn asks for it and names the rule or speaks of a block: "Lift the block on generated/", "You may push to main this once", "Retire the rule about generated files". After Claude asked, a short "yes" or "I allow it" is enough. In your own terminal, `nsit unblock <id> --why '…'` always works.
 - When your own message asks for the action ("run npm run seed anyway"), it is reminded once and not counted.
+
+## Beyond the six jobs
+
+- A failed command becomes an instruction without anyone typing a rule, also when it only worked after another step.
+- A rule ends by itself: on a day, when a branch is merged or gone, when a tag exists, when a path appears or goes.
+- A stale path is named together with the place git says it moved to.
+- A rule is backed by a check: the block, with an allowance for one turn, lifted only by the person.
+- Entries that never come up: the plugin counts how often each scoped entry is given, and `nsit tidy` lists the ones not seen for a month as candidates to retire. You decide.
+- Values are compared with `.env` files, so that a secret is never stored.
+- A reduced mode without Python: the entries are still shown at the start of a session.
 
 ## Limits
 
@@ -112,7 +123,7 @@ Then delete `.never-say-it-twice/` in a project if you no longer want its memory
 python3 -m unittest discover -s solution/tests
 ```
 
-About 450 tests, standard library only. `./check` checks the repository before hand-in.
+About 480 tests, standard library only. `./check` checks the repository before hand-in.
 
 ## How it was built
 

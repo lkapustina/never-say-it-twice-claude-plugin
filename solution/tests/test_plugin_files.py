@@ -115,6 +115,18 @@ class WiringTest(unittest.TestCase):
         for tool in ("Bash",) + guard.CHANGE_TOOLS:
             self.assertIn(tool, tools)
 
+    def test_the_plugin_says_what_it_does_where_people_install_it(self):
+        plugin = json.loads(self.read(".claude-plugin", "plugin.json"))
+        with open(os.path.join(os.path.dirname(SOLUTION), ".claude-plugin", "marketplace.json"), encoding="utf-8") as handle:
+            market = json.load(handle)
+        for description in (plugin["description"], market["plugins"][0]["description"]):
+            self.assertNotIn("My entry", description)
+            self.assertIn("memory of the project", description)
+            self.assertLess(len(description), 400)
+        self.assertEqual(market["plugins"][0]["name"], plugin["name"])
+        with open(os.path.join(os.path.dirname(SOLUTION), ".gitignore"), encoding="utf-8") as handle:
+            self.assertIn(".idea/", handle.read().split())
+
     def test_no_hook_makes_a_model_or_network_call(self):
         hooks = json.loads(self.read("hooks", "hooks.json"))
         for groups in hooks["hooks"].values():
