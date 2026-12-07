@@ -5,6 +5,7 @@ import unittest
 
 from helpers import TODAY, WHY, GitCase, ProjectCase, fake
 
+from nsit import cli
 from nsit.store import parse_entry
 
 TOKEN = fake("gh", "p_", "a1B2c3D4e5F6g7H8i9J0", "k1L2m3N4o5P6q7R8")
@@ -285,6 +286,86 @@ class UpdateTest(ProjectCase):
     def test_rewording_an_entry_is_not_a_duplicate_of_itself(self):
         first = self.add("Use pnpm, not npm.")
         self.assertEqual(self.nsit("update", first, "--rule", "Use pnpm, never npm.")[0], 0)
+
+
+class UpdateIsNotForAnotherRuleTest(ProjectCase):
+    REFUSED = (
+        ("Keep lines to 100 characters in this project.", "Keep lines to 120 characters in this project.", "it said 100 and now says 120"),
+        ("Two approvals before a merge.", "Three approvals before a merge.", "it said 2 and now says 3"),
+        ("Deploy on Thursdays.", "Deploy on Tuesdays.", "it said thursday and now says tuesday"),
+        ("Keep the v1 endpoints.", "Keep the v2 endpoints.", "it said v1 and now says v2"),
+        ("Target Python 3.8.", "Target Python 3.12.", "it said 3.8 and now says 3.12"),
+        ("Use semicolons.", "Do not use semicolons.", 'the same words, with a "not" added or taken away'),
+        ("Squash commits before merging.", "Never squash commits before merging.", 'the same words, with a "not" added or taken away'),
+        ("Use pnpm.", "Use yarn.", "it has hardly a word in common with the old rule"),
+    )
+    REFUSED_WITH_A_NEW_REASON = (
+        ("Use tabs for indentation.", "Use spaces for indentation."),
+        ("Leave src/billing alone.", "Do not touch src/billing."),  # a rewording, refused all the same: the cost is one more command
+    )
+    THROUGH = (
+        ("Every handler in src/api/ returns JSON.", "Every handler in src/http/ returns JSON.", True),  # the place was renamed
+        ("Run the linter befor every commit.", "Run the linter before every commit.", False),
+        ("Run tests with pnpm test.", "Run the tests with `pnpm test`, never `npm test`.", True),
+        ("Keep lines to 100 characters in this project.", "Keep every line to at most 100 characters.", True),
+        ("Leave src/billing alone.", "Do not touch src/billing.", False),
+        ("No deploys on Fridays.", "No deploys on Fridays or the day before a holiday.", False),
+        ("Keep lines short.", "Keep lines to 100 characters.", False),
+        ("Never push to main.", "Do not push to main directly.", False),
+        ("Use tabs for indentation.", "Use spaces for indentation.", False),  # a limit: no number, no "not", no new reason
+    )
+
+    def test_a_decision_that_changed_is_refused_and_the_supersede_line_is_printed(self):
+        entry_id = self.add("Keep lines to 100 characters in this project.", "--who", "Marta", "--when", "2026-11-02")
+        before = self.read(entry_id)
+        code, out, err = self.nsit("update", entry_id, "--rule", "Keep lines to 120 characters in this project.", "--why", "Reviewers found 100 too tight; it's 120 now.")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("nsit: not changed: the new --rule says something else than the entry does (it said 100 and now says 120).\n", err)
+        self.assertIn('  the entry: "Keep lines to 100 characters in this project."\n', err)
+        self.assertIn("it keeps who decided it and when", err)
+        line = "  nsit supersede %s --rule 'Keep lines to 120 characters in this project.' --why 'Reviewers found 100 too tight; it'\\''s 120 now.'\n" % entry_id
+        self.assertIn(line, err)
+        self.assertEqual(self.read(entry_id), before)  # nothing was written
+        code, _out, err = self.nsit("supersede", entry_id, "--rule", "Keep lines to 120 characters in this project.", "--why", "Reviewers found 100 too tight; it's 120 now.")
+        self.assertEqual((code, err), (0, ""))
+        new = [entry for entry in self.store.load()[0] if entry.status == "active"][0]
+        self.assertEqual((new.who, new.when, new.supersedes), ("tester", TODAY, entry_id))  # not Marta, and not her day
+        self.assertIn("status: superseded\n", self.read(entry_id))  # and the 100 stays on record
+
+    def test_the_pairs(self):
+        for old, new, reason in self.REFUSED:
+            self.assertEqual(cli.says_something_else(old, new, False), reason, new)
+            self.assertEqual(cli.says_something_else(old, new, True), reason, new)
+        for old, new in self.REFUSED_WITH_A_NEW_REASON:
+            self.assertEqual(cli.says_something_else(old, new, True), "a new reason comes with it, and the wording is not close to the old one", new)
+        for old, new, new_why in self.THROUGH:
+            self.assertEqual(cli.says_something_else(old, new, new_why), "", new)
+
+    def test_through_the_command(self):
+        for index, (old, new, _reason) in enumerate(self.REFUSED):
+            entry_id = self.add(old, "--id", "refused-%d" % index)
+            before = self.read(entry_id)
+            code, _out, err = self.nsit("update", entry_id, "--rule", new)
+            self.assertEqual(code, 2, new)
+            self.assertIn("nsit supersede %s --rule '%s' --why '<why it changed>'" % (entry_id, new), err)
+            self.assertEqual(self.read(entry_id), before, new)
+            os.remove(self.store.path(entry_id))
+        for index, (old, new, new_why) in enumerate(self.THROUGH):
+            entry_id = self.add(old, "--id", "through-%d" % index)
+            code, _out, err = self.nsit("update", entry_id, "--rule", new, *(["--why", "Another reason."] if new_why else []))
+            self.assertEqual((code, err), (0, ""), new)
+            self.assertIn('rule: "%s"\n' % new, self.read(entry_id))
+            os.remove(self.store.path(entry_id))
+
+    def test_the_line_carries_what_else_was_given_and_other_changes_go_through(self):
+        entry_id = self.add("Deploy on Thursdays.", "--command", "npm run deploy")
+        code, _out, err = self.nsit("update", entry_id, "--rule", "Deploy on Tuesdays.", "--who", "Oleg, ops", "--command", "make deploy", "--until", "the rota changes back")
+        self.assertEqual(code, 2)
+        self.assertIn("nsit supersede %s --rule 'Deploy on Tuesdays.' --why '<why it changed>' --who 'Oleg, ops' --command 'make deploy' --until 'the rota changes back'\n" % entry_id, err)
+        code, _out, err = self.nsit("update", entry_id, "--why", "The ops rota has its quiet day then.", "--command", "make deploy")  # another reason, another scope
+        self.assertEqual((code, err), (0, ""))
+        code, _out, err = self.nsit("update", entry_id, "--rule", "Deploy on Thursdays.", "--why", "Said again.")  # the same rule
+        self.assertEqual((code, err), (0, ""))
 
 
 class SupersedeTest(ProjectCase):
@@ -674,6 +755,53 @@ class WhoIsNoNameTest(ProjectCase):
             self.assertNotIn("note: --who", out)
             self.assertEqual([entry.who for entry in self.store.load()[0] if entry.rule == rule], [who], who)
 
+    def test_next_to_a_name_a_whole_part_that_is_only_such_a_word_becomes_their_name(self):
+        rules = ("Use tabs.", "Sort the imports.", "Squash every merge.", "Tag each release.", "Pin exact versions.", "Lint before a commit.", "Log as JSON.")
+        for rule, (who, wanted) in zip(rules, (
+            ("Marta, with the user", "Marta, with tester"),
+            ("Marta and me", "Marta and tester"),
+            ("me and Oleg", "tester and Oleg"),
+            ("the user and Marta", "tester and Marta"),
+            ("Marta & I", "Marta & tester"),
+            ("Marta and I", "Marta and tester"),
+            ("Marta, team lead, and the user", "Marta, team lead, and tester"),
+        )):
+            code, out, err = self.nsit("add", "--rule", rule, "--why", WHY, "--everywhere", "--who", who)
+            self.assertEqual((code, err), (0, ""), who)
+            self.assertIn("  note: in --who '%s' the words for the person at the keyboard name nobody, so the entry says the name it uses without --who in their place: %s\n" % (who, wanted), out)
+            self.assertEqual([entry.who for entry in self.store.load()[0] if entry.rule == rule], [wanted], who)
+
+    def test_everything_else_in_who_stays_as_given(self):
+        rules = (
+            "Use tabs.", "Sort the imports.", "Squash every merge.", "Tag each release.", "Pin exact versions.", "Lint before a commit.", "Log as JSON.",
+            "Keep handlers thin.", "Name branches by ticket.", "Write tests first.", "Use UTC everywhere.", "No wildcard imports.", "Review every migration.", "Cache nothing in views.",
+        )
+        for rule, who in zip(rules, (
+            "I. Petrov", "J. I. Smith", "Dana, user researcher", "Marta, the user experience lead", "User Support team",  # an initial, a role
+            "Oleg, on behalf of the user", "Anna (I agreed)", "Oleg (asked by the current user)",  # not a whole part
+            "Marta, developer", "Marta, project owner", "Ivan", "Marta, the user's manager", "Meike", "Marta, team lead",
+        )):
+            code, out, err = self.nsit("add", "--rule", rule, "--why", WHY, "--everywhere", "--who", who)
+            self.assertEqual((code, err), (0, ""), who)
+            self.assertNotIn("note:", out, who)
+            self.assertEqual([entry.who for entry in self.store.load()[0] if entry.rule == rule], [who], who)
+
+    def test_a_who_that_says_nothing_gets_the_default(self):
+        note = "  note: --who '%s' names nobody, so the entry says what it says without --who: %s. When someone else decided it, give that name with --who.\n"
+        rules = ("Use tabs.", "Sort the imports.", "Squash every merge.", "Tag each release.", "Pin exact versions.", "Lint before a commit.", "Log as JSON.", "Keep handlers thin.")
+        for rule, who in zip(rules, ("not stated", "unknown", "unspecified", "n/a", "none", "Not stated.", "N/A", "not specified")):
+            code, out, err = self.nsit("add", "--rule", rule, "--why", WHY, "--everywhere", "--who", who)
+            self.assertEqual((code, err), (0, ""), who)
+            self.assertIn(note % (who, "tester"), out)
+            self.assertEqual([entry.who for entry in self.store.load()[0] if entry.rule == rule], ["tester"], who)
+        code, out, err = self.nsit("add", "--source", "failure", "--who", "unknown", "--command", "make test", "--rule", "Run make setup once before make test.", "--why", "The test database is made by it.")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(note % ("unknown", "nobody: learned from a failed command"), out)
+        entry_id = self.add("Deploys are on Thursdays.", "--who", "Marta")
+        code, out, err = self.nsit("update", entry_id, "--who", "not stated")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn('who: "tester"\n', self.read(entry_id))
+
     def test_for_a_lesson_the_default_is_nobody(self):
         code, out, err = self.nsit("add", "--source", "failure", "--who", "the user", "--command", "make test", "--rule", "Run make setup once before make test.", "--why", "The test database is made by it.")
         self.assertEqual((code, err), (0, ""))
@@ -703,6 +831,44 @@ class LessonTest(ProjectCase):
         self.assertEqual(code, 0, err)
         self.assertIn('who: "Marta, who found it"\n', self.read("run-make-lint-lint-fast-1"))
         self.assertIn('who: "tester"\n', self.read(self.add("Use tabs.")))  # a decision keeps the person's name
+
+    def test_a_command_the_rule_names_and_the_entry_does_not_come_up_for_gets_a_note(self):
+        rule = "Run tests with `make test`, not pytest; on a fresh checkout run `make setup` first."
+        code, out, err = self.nsit("add", "--id", "tests", "--source", "failure", "--command", "pytest", "--rule", rule, "--why", "pytest is not installed; the test database is made by make setup.")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(
+            "  note: the rule names `make test` and `make setup`, and the entry comes up only for: commands: pytest. A session that runs "
+            "one of them without that will not be given it again. If the lesson is about them too, add: "
+            "nsit update tests --command 'pytest' --command 'make test' --command 'make setup'\n",
+            out,
+        )
+        self.assertEqual(self.store.get("tests").commands, ["pytest"])  # only a note: nothing is changed
+        code, out, err = self.nsit("update", "tests", "--command", "pytest", "--command", "make test", "--command", "make setup")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.store.get("tests").commands, ["pytest", "make test", "make setup"])
+
+    def test_no_note_when_the_commands_are_all_there_or_the_rule_names_none(self):
+        for index, (rule, flags) in enumerate((
+            ("Run `make setup` before `make test`.", ["--command", "make test", "--command", "make setup"]),
+            ("Run `make setup` before `make test`.", ["--command", "make *"]),
+            ("Run make setup before make test.", ["--command", "pytest"]),  # no backticks: nothing is read out of plain words
+            ("Run `make setup` first: it makes `.cache/testdb.json`, which `unittest` needs.", ["--command", "make setup"]),
+            ("Run `make setup` before `make test`.", ["--everywhere"]),  # listed in full in every session anyway
+        )):
+            code, out, err = self.nsit("add", "--id", "lesson-%d" % index, "--source", "failure", "--rule", rule, "--why", WHY, *flags)
+            self.assertEqual((code, err), (0, ""), rule)
+            self.assertNotIn("note: the rule names", out, rule)
+            os.remove(self.store.path("lesson-%d" % index))
+        code, out, err = self.nsit("add", "--rule", "Run `make setup` before `make test`.", "--why", WHY, "--command", "pytest")  # a decision, no lesson
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("note: the rule names", out)
+
+    def test_the_note_keeps_the_rest_of_the_scope_and_reads_longer_commands(self):
+        rule = "Run `python -m pytest tests/unit` through `npm run test:py`, after `./scripts/seed.sh`."
+        code, out, err = self.nsit("add", "--id", "py", "--source", "failure", "--command", "python -m pytest", "--path", "tests/**", "--rule", rule, "--why", WHY)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("the rule names `npm run` and `./scripts/seed.sh`, and the entry comes up only for: paths: tests/**; commands: python -m pytest.", out)
+        self.assertIn("add: nsit update py --path 'tests/**' --command 'python -m pytest' --command 'npm run' --command './scripts/seed.sh'\n", out)
 
     def test_an_entry_that_turns_out_to_be_a_lesson_loses_the_name_it_got_by_default(self):
         entry_id = self.add("Run make setup once before make test.", "--command", "make test")

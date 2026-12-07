@@ -172,6 +172,17 @@ class WithPythonTest(WrapperCase):
         with open(os.path.join(self.root, "plugin-data", "sessions", "session-1.turn")) as handle:
             self.assertRegex(handle.read(), r"^turn:p-1\nlesson:[0-9a-f]{16}:npm\nfail:[0-9a-f]{16}:make\nran\nasked\n$")
 
+    def test_the_hooks_see_a_failure_that_a_pipe_hides(self):
+        worked = dict(hook_event_name="PostToolUse", prompt_id="p-2", tool_name="Bash")
+        output = {"stdout": "/usr/bin/python: No module named pytest", "stderr": "", "interrupted": False, "isImage": False, "noOutputExpected": False}
+        said = self.hook("post-tool-use", tool_input={"command": "python -m pytest 2>&1 | tail -20"}, tool_response=output, **worked)
+        self.assertEqual(said["hookEventName"], "PostToolUse")
+        self.assertIn("nsit add --source failure --command", said["additionalContext"])
+        self.assertEqual(self.hook("post-tool-use", tool_input={"command": "cat build.log | tail"}, tool_response=output, **worked), {})  # only read
+        self.assertEqual(self.hook("post-tool-use", tool_input={"command": "python -m pytest --version"}, tool_response=output, **worked), {})  # nothing hidden
+        with open(os.path.join(self.root, "plugin-data", "sessions", "session-1.turn")) as handle:
+            self.assertRegex(handle.read(), r"^turn:p-2\nlesson:[0-9a-f]{16}:python\nok:[0-9a-f]{16}\n$")  # the plain call ended well: it works now
+
     def test_the_hook_blocks_what_breaks_a_rule_until_the_person_lifts_it(self):
         code, _out, err = self.sh(NSIT, "add", "--id", "no-edits", "--rule", "Never edit generated/ by hand.", "--why", WHY, "--breaks-path", "generated/**", "--instead", "Run make gen.", "--block")
         self.assertEqual(code, 0, err)

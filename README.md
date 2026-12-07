@@ -74,7 +74,7 @@ Three parts: hooks, one skill (`never-say-it-twice:remember`, which tells Claude
 | SessionStart | Ends entries whose day or condition has come. Shows the index of active entries, and under "Needs attention" what is stale, what `CLAUDE.md` repeats, what has not come up for a month, and what could not be loaded. | 125 ms |
 | UserPromptSubmit | Ends entries that are due. Brings up entries for the kind of work the message names. Adds one line when the message reads like a decision or a correction. Notes whether the message asks to lift a block. | 170 ms |
 | PreToolUse (Bash, Read, Edit, Write, NotebookEdit, Grep, Glob) | Lets one plain `nsit` command run. Brings up the entries for this file or command, as a note; a command is held back once only when its entry was not in this session's index in the last 20 minutes. Holds back or denies an action that breaks a rule. | 135 ms |
-| PostToolUse (Bash, Edit, Write, NotebookEdit) | Counts a broken rule once the action has really run. Notes that a program which failed earlier works now. | 135 ms |
+| PostToolUse (Bash, Edit, Write, NotebookEdit) | Counts a broken rule once the action has really run. Notes that a program which failed earlier works now. Reads the output of a call whose line hides the exit code (a pipe, `;`, `||`) for signs of a failure. | 135 ms |
 | PostToolUseFailure (Bash) | When the failure looks like the wrong tool or a missing step, asks Claude to record what works. | 135 ms |
 | Stop | Once per turn, when a command failed and nothing was recorded, asks whether there is a lesson. Not when a file was edited and the command then worked: that was the code. | 95 ms |
 
@@ -92,7 +92,8 @@ The index stays under Claude Code's limit for a hook's output. Up to about 25 en
 
 ## Beyond the six jobs
 
-- A failed command becomes an instruction without anyone typing a rule, also when it only worked after another step.
+- A failed command becomes an instruction without anyone typing a rule, also when it only worked after another step, and when a pipe hid the failure (`make test 2>&1 | tail -20`).
+- The entries are plain files in the project: a teammate who pulls the repository and has the plugin gets the same memory, with who decided what.
 - A rule ends by itself: on a day, when a branch is merged or gone, when a tag exists, when a path appears or goes.
 - A stale path is named together with the place git says it moved to.
 - A rule is backed by a check: the block, with an allowance for one turn, lifted only by the person.
@@ -106,6 +107,7 @@ The index stays under Claude Code's limit for a hook's output. Up to about 25 en
 - **The reminder to record is pattern matching.** On messages written for the test it caught about three of four that should be recorded, and almost no plain task request. A wish passed on from a named person ("Marta wants handlers to return plain dicts") gets the line too; about half of the messages where a named person wants something for the task at hand only get it as well. It misses a standing order that reads like a task ("Do not add comments that restate the code"). Claude is also told at the start of each session what is worth recording.
 - **Finding lines in `CLAUDE.md` is word matching.** After a new entry it found 84% of the lines on the same subject in a test set, and about one line in three it pointed at was about something else; Claude reads them and decides. Paraphrases that share no word are missed.
 - **The secret check is pattern matching** too: known key formats, values that look random, values from `.env` files, wordings like "the password is …". It can refuse a harmless value, and a secret in an unusual shape can get through.
+- **A failure behind a pipe is found by its output.** `make test 2>&1 | tail -20` ends with 0, so the plugin reads the output for what only a failed program prints (`make: *** … Error 1`, "command not found", "No module named", a test runner's line for a failed run). On a test set written for it, it saw 42 of 50 hidden failures and took 3 of 60 good calls for one; those three were linter reports, which no longer count. A program that fails without such a sign is missed.
 - A failed command is asked about only when its output looks like a lesson or it stays unsolved in the turn; a lesson hidden in an ordinary test failure is not noticed.
 - Tested on Linux with Python 3.12 and bash. The code is written for Python 3.8 and POSIX sh; macOS and zsh were not run.
 
@@ -123,7 +125,7 @@ Then delete `.never-say-it-twice/` in a project if you no longer want its memory
 python3 -m unittest discover -s solution/tests
 ```
 
-About 480 tests, standard library only. `./check` checks the repository before hand-in.
+About 530 tests, standard library only. `./check` checks the repository before hand-in.
 
 ## How it was built
 

@@ -25,7 +25,7 @@ import sys
 from typing import List, Optional, Sequence, Tuple
 
 from . import dedupe, gitlocal, instructions, secretscan, stale, tidy, until, usage
-from .scope import path_matches, path_parts, path_regex, static_prefix
+from .scope import command_matches, commands_in, path_matches, path_parts, path_regex, static_prefix
 from .store import ID_RE, Entry, Store, clean, find_root, is_date, parse_check, slug, validate
 
 OK, FAILED, USAGE, DUPLICATE, SECRET, MISSING = 0, 1, 2, 3, 4, 5
@@ -524,31 +524,134 @@ def _check_repeats(run: Run, entry: Entry) -> None:
 
 # Words for the person at the keyboard: they name nobody, and the next reader cannot tell who that was.
 _AT_THE_KEYBOARD = frozenset("user me i myself owner developer dev person human author you operator programmer engineer requester".split())
-_SAYS_NO_MORE = frozenset("the a an this that my our current present project repo repository codebase code at keyboard of in here".split())
+_SAYS_NO_MORE = frozenset(
+    "the a an this that my our current present project repo repository codebase code at keyboard of in here request requested and with plus".split()
+)
+# A `--who` that says nothing at all: "not stated", "unknown", "n/a".
+_SAYS_NOTHING = frozenset(
+    """
+    unknown unspecified unstated unnamed unclear anonymous none nobody na tbd someone somebody anyone
+    not-stated not-specified not-given not-known not-mentioned not-said not-sure not-clear not-applicable not-available
+    n-a no-one no-name nobody-in-particular
+    """.split()
+)
+_AN_INITIAL = re.compile(r"^[A-Za-z]\.$")
+# Next to a name, a whole part of the value that is nothing but such a word, and one that cannot be the
+# other person's role: "Marta, with the user", "Marta and me", "Marta & I". "Marta, developer" stays.
+_PARTS = re.compile(r"(\s*[,;]\s*|\s+[&+]\s+|\s+and\s+|\s+with\s+|\s+plus\s+)")
+_LEADS_IN = re.compile(r"^(?:together\s+with|with|and|plus)\s+", re.IGNORECASE)
+_ONLY_THE_USER = re.compile(r"(?:(?:[Tt]he|[Tt]his)\s+)?(?:current\s+)?[Uu]ser|[Mm]e|[Mm]yself|I|[Tt]he\s+(?:human|requester|person\s+at\s+the\s+keyboard)")
 
 
 def is_no_name(who: str) -> bool:
     """Whether `--who` is only a word for the person at the keyboard: "the user", "me", "project owner", "the developer"."""
+    if _AN_INITIAL.match(who.strip()):
+        return False
     words = [word for word in re.findall(r"[a-z]+", who.lower()) if word not in _SAYS_NO_MORE]
     return bool(words) and all(word in _AT_THE_KEYBOARD for word in words)
+
+
+def says_nothing(who: str) -> bool:
+    """Whether `--who` names nobody at all: "not stated", "unknown", "unspecified", "n/a", "none"."""
+    return "-".join(re.findall(r"[a-z]+", who.lower())) in _SAYS_NOTHING
+
+
+def _with_the_name(who: str, name: str) -> str:
+    """`who` with the person's name in place of each whole part that is nothing but a word for them."""
+    parts = _PARTS.split(who)
+    for place in range(0, len(parts), 2):
+        part = parts[place]
+        lead = _LEADS_IN.match(part.lstrip())
+        core = part.strip()[lead.end():] if lead else part.strip()
+        if _ONLY_THE_USER.fullmatch(core.strip()):
+            before = part[: len(part) - len(part.lstrip())] + (lead.group(0) if lead else "")
+            parts[place] = before + name + part[len(part.rstrip()):]
+    return "".join(parts)
 
 
 def _who(args: argparse.Namespace, run: Run, source: Optional[str] = None) -> str:
     """Who decided it. A lesson from a failure was decided by nobody, unless the command line names someone.
 
-    A word for the person at the keyboard ("the user") is no name: the default is used in its place, and said.
+    A word for the person at the keyboard ("the user"), or one that says nothing ("not stated"), is no
+    name: the default is used in its place, and said. Next to a name, only a whole part of the value
+    that is nothing but such a word is replaced ("Marta, with the user"); all else stays as given.
     """
     given = clean(args.who or "")
-    if given and not is_no_name(given):
-        return given
+    nothing = says_nothing(given)
+    if given and not nothing and not is_no_name(given):
+        named = _with_the_name(given, clean(run.who()))
+        if named != given:
+            run.notes.append(
+                "  note: in --who '%s' the words for the person at the keyboard name nobody, so the entry says the name it "
+                "uses without --who in their place: %s" % (given, named)
+            )
+        return named
     lesson = clean(source if source is not None else (args.source or "")).lower() == "failure"
     who = NOBODY if lesson else clean(run.who())
     if given:
         run.notes.append(
-            "  note: --who '%s' is a word for the person at the keyboard and no name, so the entry says what it says without "
-            "--who: %s. When someone else decided it, give that name with --who." % (given, who)
+            "  note: --who '%s' %s, so the entry says what it says without --who: %s. When someone else decided it, give "
+            "that name with --who." % (given, "names nobody" if nothing else "is a word for the person at the keyboard and no name", who)
         )
     return who
+
+
+_IN_BACKTICKS = re.compile(r"`([^`\n]{1,80})`")
+_PROGRAMS = frozenset(
+    """
+    make just task npm npx pnpm yarn bun node deno pip pip3 poetry uv pipenv pdm conda python python3 pytest tox nox ruff mypy
+    black flake8 cargo go gradle gradlew mvn mvnw docker docker-compose podman git rake bundle php composer dotnet
+    terraform kubectl helm jest vitest mocha eslint tsc sh bash
+    """.split()
+)
+
+
+def _commands_named(rule: str) -> List[str]:
+    """The commands a rule names in backticks, each as its first words: "Run `make setup` before `make test`" gives both."""
+    found = []  # type: List[str]
+    for text in _IN_BACKTICKS.findall(rule):
+        for words in commands_in(text):
+            name = os.path.basename(words[0])
+            plain = re.match(r"^[a-z][a-z0-9_-]*$", name) is not None
+            if not (name in _PROGRAMS or words[0].startswith("./") or (plain and len(words) > 1 and "." not in words[1])):
+                continue  # `.cache`, `unittest`, `settings.json`: not a command line
+            first = words[:1]
+            for word in words[1:3]:
+                if not re.match(r"^[A-Za-z0-9][\w:./-]*$|^-m$", word):
+                    break
+                first.append(word)
+            first = " ".join(first[:2] if first[1:2] != ["-m"] else first[:3])
+            if first not in found:
+                found.append(first)
+    return found
+
+
+def _say_commands_left_out(run: Run, entry: Entry) -> None:
+    """For a lesson from a failed command: name the commands its rule speaks of and the entry does not come up for."""
+    if clean(entry.source).lower() != "failure" or not entry.scoped:
+        return
+    left_out = [named for named in _commands_named(entry.rule) if not command_matches_any(entry.commands, named)]
+    if not left_out:
+        return
+    scope_flags = ["--path '%s'" % path for path in entry.paths] + ["--command '%s'" % command for command in entry.commands]
+    scope_flags += ["--command '%s'" % named for named in left_out] + ["--task '%s'" % task for task in entry.tasks]
+    run.say(
+        "  note: the rule names %s, and the entry comes up only for: %s. A session that runs %s without that will not be "
+        "given it again. If the lesson is about %s too, add: nsit update %s %s"
+        % (
+            " and ".join("`%s`" % named for named in left_out),
+            entry.scope_text(),
+            "it" if len(left_out) == 1 else "one of them",
+            "it" if len(left_out) == 1 else "them",
+            entry.id,
+            " ".join(scope_flags),
+        )
+    )
+
+
+def command_matches_any(patterns: Sequence[str], command: str) -> bool:
+    words = [command.split()]
+    return any(command_matches(pattern, words) for pattern in patterns)
 
 
 def _add(args: argparse.Namespace, run: Run) -> int:
@@ -588,6 +691,7 @@ def _add(args: argparse.Namespace, run: Run) -> int:
     run.store.save(entry)
     run.say("saved %s (%s)" % (entry.id, run.store.relative_path(entry.id)))
     _describe(run, entry, entries)
+    _say_commands_left_out(run, entry)
     _say_lines(run, [entry])
     return OK
 
@@ -608,9 +712,83 @@ def _still_named(entry: Entry, left: Sequence[str]) -> List[str]:
     return found
 
 
+_NUMBER_WORDS = dict(zip("zero one two three four five six seven eight nine ten eleven twelve".split(), range(13)))
+_A_VALUE = re.compile(
+    r"(?i)(?<![\w./-])(?:\d+(?:[.,:]\d+)*%?|v\d+(?:\.\d+)*|" + "|".join(_NUMBER_WORDS) + r"|"
+    r"mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|"
+    r"january|february|march|april|june|july|august|september|october|november|december)(?![\w/-])"
+)
+
+
+def _values(text: str) -> List[str]:
+    """The numbers, versions, weekdays and months a rule names: what a decision turns on."""
+    found = []  # type: List[str]
+    for word in _A_VALUE.findall(text):
+        word = word.lower()
+        word = str(_NUMBER_WORDS[word]) if word in _NUMBER_WORDS else word[:-1] if word.endswith("days") else word
+        if word not in found:
+            found.append(word)
+    return sorted(found)
+
+
+def says_something_else(old: str, new: str, new_why: bool) -> str:
+    """Why a new wording is another rule and not the old one in better words. "" when it is the old one.
+
+    Plain signs, no model: a number, a version, a weekday or a month that changed; the same
+    words with a "not" added or taken away; hardly a word in common; or a new reason together
+    with a wording that is not close to the old one. A place that was renamed ("src/api/"
+    to "src/http/") leaves the rest of the words as they were, and goes through.
+    """
+    if dedupe.same(old, new):
+        return ""
+    before, after = _values(old), _values(new)
+    if before and after and before != after:
+        return "it said %s and now says %s" % (", ".join(before), ", ".join(after))
+    one, two = dedupe.tokens(old), dedupe.tokens(new)
+    if one == two and instructions.said_no_to(old) != instructions.said_no_to(new):
+        return "the same words, with a \"not\" added or taken away"
+    if not dedupe.related(old, new):
+        return "it has hardly a word in common with the old rule"
+    if new_why and not dedupe.alike(old, new):
+        return "a new reason comes with it, and the wording is not close to the old one"
+    return ""
+
+
+def _quoted(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+ANOTHER_RULE = (
+    "not changed: the new --rule says something else than the entry does (%s).\n"
+    "  the entry: \"%s\"\n"
+    "`nsit update` is for the same rule in better words, with another reason or another scope: it keeps who decided it "
+    "and when. A decision that changed is a new entry that replaces the old one, and the old one stays on record:\n"
+    "  %s\n"
+    "Give --who when someone other than the person you are talking to decided the change."
+)
+
+
+def _refuse_another_rule(args: argparse.Namespace, entry_id: str, old_rule: str, old_why: str) -> None:
+    """Stop an update whose --rule is a new decision, before anything is written, and name the command for that."""
+    if args.rule is None:
+        return
+    new_why = args.why is not None and not dedupe.same(clean(args.why), old_why)
+    reason = says_something_else(old_rule, clean(args.rule), new_why)
+    if not reason:
+        return
+    line = ["nsit supersede %s --rule %s --why %s" % (entry_id, _quoted(clean(args.rule)), _quoted(clean(args.why)) if args.why else "'<why it changed>'")]
+    if args.who:
+        line.append("--who %s" % _quoted(clean(args.who)))
+    for flag, values in (("--path", args.path), ("--command", args.command), ("--task", args.task)):
+        line.extend("%s %s" % (flag, _quoted(value)) for value in values or [])
+    if args.until:
+        line.append("--until %s" % _quoted(clean(args.until)))
+    raise Stop(USAGE, ANOTHER_RULE % (reason, old_rule, " ".join(line)))
+
+
 def _update(args: argparse.Namespace, run: Run) -> int:
     entry, entries = _active(run, args.id)
-    old_rule = entry.rule
+    old_rule, old_why = entry.rule, entry.why
     changed = False
     for name in ("rule", "why", "source"):
         value = getattr(args, name)
@@ -643,6 +821,7 @@ def _update(args: argparse.Namespace, run: Run) -> int:
     _check(run, entry)
     if not dedupe.same(old_rule, entry.rule):
         _check_new_rule(entry, entries, args.distinct_from, skip=(entry.id,))
+    _refuse_another_rule(args, entry.id, old_rule, old_why)  # nothing has been written yet
     run.store.save(entry)
     run.say("updated %s (%s)" % (entry.id, run.store.relative_path(entry.id)))
     _describe(run, entry, entries)

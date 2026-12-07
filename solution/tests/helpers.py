@@ -147,11 +147,11 @@ class HookCase(ProjectCase):
         given.update(fields)
         return self._answer(post_tool_use.run_failure, self.call("PostToolUseFailure", **given), "PostToolUseFailure").get("additionalContext", "")
 
-    def worked(self, command, **fields):
-        """Run the PostToolUse hook for a Bash command that ended with 0."""
+    def worked(self, command, output="", **fields):
+        """Run the PostToolUse hook for a Bash command that ended with 0, with `output` as what it printed."""
         from nsit import post_tool_use
 
-        response = {"stdout": "", "stderr": "", "interrupted": False}
+        response = {"stdout": output, "stderr": "", "interrupted": False, "isImage": False, "noOutputExpected": False}
         stdin = self.call("PostToolUse", tool_name="Bash", tool_input={"command": command}, tool_response=response, tool_use_id="toolu_01", **fields)
         return self._answer(post_tool_use.run, stdin, "PostToolUse")
 

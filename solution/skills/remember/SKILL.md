@@ -35,6 +35,8 @@ The start of the session listed the active entries, and `nsit list` shows them a
 | The rule changed, and the new one replaces the old | `nsit supersede <id> --rule '…' --why '…'` |
 | It no longer applies, or its "until" has happened | `nsit retire <id> --why '…'` |
 
+`nsit update` keeps who decided the entry and when, so it is not for a decision that changed. When its `--rule` says something else than the entry does (a number, a version or a day that changed, a "not" added or taken away, a new reason with other words), `nsit` changes nothing and prints the `nsit supersede` line to run instead.
+
 Never leave two active entries that contradict each other.
 
 ## Adding an entry
@@ -47,7 +49,7 @@ nsit add --rule 'Run the tests with pnpm test, never npm test.' \
 
 ```bash
 nsit add --rule 'Leave the pricing page alone.' \
-         --why 'The redesign will replace it.' --who 'Anna, design' \
+         --why 'The redesign will replace it.' --who 'Anna' \
          --path 'src/pages/pricing/**' --until-branch redesign
 ```
 
@@ -82,7 +84,7 @@ nsit add --rule 'Never edit generated/ by hand; change the schema and run make g
     You can give the person's own words next to it with `--until '…'`. If `nsit` answers that the condition cannot be checked or is met already, give the end in words instead. When `--until` alone is words that name a branch of this repository and say it is merged (`'the redesign branch is merged'`), `nsit` adds the check itself and says so; `--until-branch` is still the sure way.
   - `--until 'TEXT'`: anything else, in words, such as `'the client signs off'`. Only a person can tell when that has happened: when you learn that it has, end the entry with `nsit retire`.
 - `--when YYYY-MM-DD`: the day it was decided. Leave it out only when it is being decided now, in this conversation: it then defaults to today. When the person says it was decided earlier ("yesterday", "last week", "on Monday", "in the March planning"), work that day out from today's date and pass it; never let today's date stand for an earlier decision. For a vague time, pass the nearest day you can work out: seven days back for "last week", the first of the month for "in March".
-- `--who NAME`: who decided or said it. When the person tells you it came from someone else ("Marta decided…", "the client wants…"), pass that name and role: `--who 'Marta, team lead'`. A wish that is passed on counts as a decision of that person: "Marta wants handlers to return plain dicts", "Oleg asked us to keep the v1 endpoints", "Anna prefers one commit per PR". Leave `--who` out only when the person you are talking to decided it themselves; it then defaults to the git user. Do not pass a word for that person in its place ("the user", "me", "project owner", "the developer"): it names nobody, and `nsit` then uses the default and says so. With `--source failure` leave it out too: nobody decided a lesson, and the entry then says so.
+- `--who NAME`: who decided or said it. When the person tells you it came from someone else ("Marta decided…", "the client wants…"), pass that name: `--who 'Marta'`. Add a role only when the person gave one ("our tech lead Marta decided…" gives `--who 'Marta, tech lead'`); never make one up, and never add "with the user". A wish that is passed on counts as a decision of that person: "Marta wants handlers to return plain dicts", "Oleg asked us to keep the v1 endpoints", "Anna prefers one commit per PR". Leave `--who` out only when the person you are talking to decided it themselves; it then defaults to the git user. Do not pass a word for that person in its place ("the user", "me", "project owner", "the developer"), and do not pass "not stated" or "unknown" when the message names nobody: neither is a name, and `nsit` then uses the default and says so. With `--source failure` leave it out too: nobody decided a lesson, and the entry then says so.
 - `--source TEXT`: where it came from: `chat` (the default), `correction`, `failure`, or the file it was moved from, such as `CLAUDE.md`.
 - What breaks it, when the rule forbids an action. This is not the same as where it applies: a command a rule applies to is often the right one to run.
   - `--breaks-command TEXT`: a command that breaks the rule when it runs, such as `'npm install*'` or `'git push * main'`. A `*` inside a word is a wildcard; a `*` on its own stands for any words, also none. Can repeat.
@@ -110,10 +112,12 @@ nsit add --source failure --command 'npm test' \
          --why 'npm cannot resolve the workspace packages; the lockfile is pnpm'\''s.'
 ```
 
-- `--command`: the first words of the command that failed, and of the one that works if the lesson is about that one. The entry is then listed at the start of every session, and comes up again when such a command runs.
+- `--command`: the first words of the command that failed, once for each command that failed on the way and not only the first (`--command 'pytest' --command 'make test'`), and of the one that works if the lesson is about that one. The entry is listed at the start of every session as being for those commands only, and comes up again when one of them runs: a command the rule speaks of and `--command` leaves out gets no reminder. `nsit` prints a note when the rule names a command in backticks that is not among them.
 - `--rule`: what to do from the start, so that following it avoids the failure. Not what to do once it has failed again. Right: "Run make setup before make test." Wrong: "If make test fails, run make setup": that lets the next session fail first. When more than one thing failed on the way (`pytest` is not installed, then `make test` misses its database, then `make setup && make test` works), the rule is the whole working way from the start: "Run the tests with make setup, then make test; pytest is not installed here."
 - `--why`: what was tried and why it fails without that.
 - Record it when you know what works, not at the first error. A test that fails because of the code you are changing, a compile error, a typo in your own command: none of these says how the project works, so record nothing.
+
+A command whose line hides its exit code (`make test 2>&1 | tail -20` ends with 0 whatever `make` did) counts as failed when its output shows it: the plugin reads the output for clear signs such as `make: *** [...] Error 1`, "command not found" or "No module named".
 
 The plugin asks about this in two places: next to the result of a failed command that looks like such a failure, and once at the end of a turn in which a command failed and nothing was recorded, unless a file was edited and the command then worked (then the code was at fault). A command that failed, and worked after another step with no file edited, is the typical lesson: that other step, done first. "Nothing to record" is a fine answer to both; then just go on. The question at the end is firmer when the failure looked like the wrong tool or a missing step and another command worked afterwards: then the working way was found in this turn, and it is to be recorded unless the memory already has it.
 

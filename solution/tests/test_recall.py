@@ -514,6 +514,30 @@ class DecisionWordsTest(unittest.TestCase):
         ):
             self.assertTrue(nudge.reads_like_a_decision(message), message)
 
+    def test_again_with_a_file_name_in_it_reads_as_broken_again(self):
+        for message in (
+            "You edited generated/config.py by hand again, that is the third time.",
+            "You changed db/migrations/002_add_users.sql again.",
+            "You committed the .env file again!",
+            "You modified package-lock.json again even though I told you not to.",
+            "You pushed to main again.",
+            "Make sure this cannot happen again",
+            "Don't let this happen again.",
+            "I fixed it by hand. That must not happen again.",
+        ):
+            self.assertTrue(nudge.says_again(message), message)
+            self.assertTrue(nudge.reads_like_a_decision(message), message)
+        for message in (
+            "Run the tests again.",
+            "Try again with the other parser.",
+            "The test failed again, look at the log.",
+            "Can you run generated/config.py again?",
+            "You ran npm install. Run it again with --force.",
+            "This is the second time the build is red today, what changed?",
+        ):
+            self.assertFalse(nudge.says_again(message), message)
+            self.assertFalse(nudge.reads_like_a_decision(message), message)
+
     def test_what_a_named_person_wants_gets_the_line(self):
         for message in (
             "Marta wants handlers to return plain dicts, not Response objects, since the gateway team parses them. Add a /health handler to src/api/handlers.py.",

@@ -7,7 +7,9 @@ Plain pattern matching on the message, no model is asked. Four kinds of message 
   - a correction that says how the project works: "No, that's wrong: we deploy from the release
     branch", "That's not right, migrations live in db/";
   - a complaint that something happened again: "you did it again", "wrong again", "this is the
-    third time you ...", "I told you twice". The line then also says to turn the rule's block on;
+    third time you ...", "I told you twice", "You edited generated/config.py by hand again", or
+    that it must not happen again ("Make sure this cannot happen again"). The line then also
+    says to turn the rule's block on;
   - a bare standing order about how to work: "Never push to main.";
   - one that passes on what a named person wants, prefers, asks for, insists on, expects or says:
     "Marta wants handlers to return plain dicts", "Oleg asked us to keep the v1 endpoints",
@@ -137,7 +139,11 @@ _AGAIN = re.compile(
       | you(?:['’]re|\s+are)\s+(?:doing|making)\s+(?:it|that|this|the\s+same(?:\s+(?:thing|mistake))?)\s+again
       | you\s+(?:keep|kept)\s+(?:on\s+)?[a-z]+ing | i\s+keep\s+(?:on\s+)?(?:telling|saying|asking|reminding|repeating)
       | (?:^|(?<=[.!?\n]))\s*(?:that['’]?s\s+(?:the\s+)?)?""" + _NTH + r"""\s+time(?:\s+(?:now|already|today|this\s+week))?\s*[:.!,]
-      | (?P<you>you)(?:['’]ve|\s+have)?\s+(?:just\s+|still\s+|once\s+again\s+|again\s+)?(?:""" + _DID + r""")\s[^.!?\n]{0,70}?\b(?:again|once\s+more|a\s+""" + _NTH + r"""\s+time)(?![A-Za-z])
+      | (?P<you>you)(?:['’]ve|\s+have)?\s+(?:just\s+|still\s+|once\s+again\s+|again\s+)?(?:""" + _DID + r""")\s(?:[^.!?\n]|\.(?=\w)){0,90}?\b(?:again|once\s+more|a\s+""" + _NTH + r"""\s+time)(?![A-Za-z])
+      | (?:that|this|it)(?:['’]s|\s+is|\s+was)\s+(?:now\s+|already\s+)?(?:the\s+)?""" + _NTH + r"""\s+time(?:\s+(?:now|already|today|this\s+week))?\s*(?:[:.!,]|$)
+      | (?:make\s+sure|ensure|see\s+to\s+it|so)\s+(?:that\s+)?(?:this|that|it)\s+(?:can(?:not|['’]?t)|can\s+never|never|does\s+not|doesn['’]?t|won['’]?t|will\s+not|will\s+never|must\s+not)\s+happens?\s+again
+      | (?:don['’]?t|do\s+not|never)\s+let\s+(?:this|that|it)\s+happen\s+again
+      | (?:this|that|it)\s+(?:must\s+not|must\s+never|can(?:not|['’]?t)|can\s+never|should\s+never|should\s+not|shouldn['’]?t|may\s+not)\s+happen\s+again
       | (?:once\s+more|once\s+again|yet\s+again|again)\s+you\s+(?:""" + _DID + r""")
       | (?:wrong|not\s+this|not\s+that)\s+again | (?<![a-z]\s)not\s+again | (?:^|(?<=[.!?\n]))\s*again\s*[?!]
       | (?:the\s+|a\s+)?""" + _NTH + r"""\s+time\s+(?:that\s+|now\s+|today\s+|this\s+(?:week|morning|session)\s+|in\s+a\s+row\s+)?(?:you|i|i['’]ve|i['’]m|we|we['’]ve)
@@ -345,7 +351,7 @@ NAMED = (
     "is an entry, with that person as `--who`."
 )
 BROKEN_AGAIN = (
-    " It reads as if a rule was broken again. If so, name the action that breaks the rule and turn its block on, so that the "
+    " It reads as if a rule was broken again, or as if it must not happen again. If so, name the action that breaks the rule and turn its block on, so that the "
     "plugin denies that action from now on instead of reminding: `nsit update <id> --breaks-command '...' --broken` or "
     "`--breaks-path '...'` for an entry there is, `nsit add ... --breaks-path '...' --broken` when the rule is not an entry yet "
     "(also when it is only written in CLAUDE.md)."
