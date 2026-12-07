@@ -1,10 +1,22 @@
-"""What a session has already been given, so that an entry comes up once and not at every call.
+"""What the hooks remember about a session, so that an entry comes up once and not at every call.
 
-Two small files per session, kept outside the project and outside the memory folder: in the
+Small files per session, kept outside the project and outside the memory folder: in the
 plugin's own data folder (CLAUDE_PLUGIN_DATA) when Claude Code names one, otherwise in a folder
-of the user's own under the system's temporary folder. Both hold entry ids, one per line, and
-nothing else: `<session>.ids` has every entry given so far, `<session>.last` the ones given
-most recently. Files of sessions long gone are removed when a session starts.
+of the user's own under the system's temporary folder. Files of sessions long gone are removed
+when a session starts.
+
+  <session>[.<agent>][.<kind>].ids   entry ids, one per line: every entry given so far (Shown).
+                                     Kinds: none (entries brought up), `until` (asked about),
+                                     `held` (held back because the action breaks the entry),
+                                     `fails` (a hash per program whose failure was asked about).
+  <session>[...].last                the ones given most recently
+  <session>[.<agent>].turn           notes about the turn in progress (Turn): its id from Claude
+                                     Code, `grant:<entry id>`, `pass:<entry id>`, `denied:<entry
+                                     id>`, `broke:<entry id>:<id of the tool call>`,
+                                     `fail:<hash>[:<program name>]`, `ok:<hash>`, `rec`, `asked`
+
+Nothing of what was said, of a command line or of a command's output is ever written here:
+ids, hashes and plain program names only.
 """
 import os
 import re
@@ -18,6 +30,8 @@ from .store import ID_RE, STORE_DIR
 FOLDER = "sessions"
 ENDING = ".ids"
 LATEST = ".last"
+TURN = ".turn"
+TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,139}$")
 KEEP_SECONDS = 14 * 24 * 3600
 # Calls that Claude sends in one go are checked within moments of each other, before Claude has
 # read the answer to any of them. An entry given less than this long ago has not been read yet.
@@ -68,12 +82,12 @@ def _name(text: object) -> str:
 class Shown(object):
     """The ids of the entries already given in one session (or to one subagent of it)."""
 
-    def __init__(self, env: dict, session_id: object, agent_id: object = "") -> None:
+    def __init__(self, env: dict, session_id: object, agent_id: object = "", kind: str = "") -> None:
         self.path = None  # type: Optional[str]
         session, agent = _name(session_id), _name(agent_id)
         where = folder(env) if session else None
         if where:
-            self.path = os.path.join(where, session + ("." + agent if agent else "") + ENDING)
+            self.path = os.path.join(where, session + ("." + agent if agent else "") + ("." + kind if kind else "") + ENDING)
 
     @property
     def usable(self) -> bool:
@@ -128,6 +142,67 @@ class Shown(object):
         return True
 
 
+class Turn(object):
+    """Notes about the turn in progress: one short token per line, in the order they were made.
+
+    The first line names the turn (Claude Code's id for the person's message). Notes of another
+    turn are never read: a grant or a pass ends with its turn even if nothing clears it.
+    """
+
+    def __init__(self, env: dict, session_id: object, turn_id: object = "", agent_id: object = "") -> None:
+        self.path = None  # type: Optional[str]
+        session, agent = _name(session_id), _name(agent_id)
+        where = folder(env) if session else None
+        if where:
+            self.path = os.path.join(where, session + ("." + agent if agent else "") + TURN)
+        self.head = "turn:" + (_name(turn_id).lower() or "none")
+
+    @property
+    def usable(self) -> bool:
+        return self.path is not None
+
+    def _lines(self) -> List[str]:
+        if self.path is None:
+            return []
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as handle:
+                return [line.strip() for line in handle if TOKEN_RE.match(line.strip())]
+        except OSError:
+            return []
+
+    def _write(self, tokens: Iterable[str], how: int) -> bool:
+        if self.path is None:
+            return False
+        text = "".join(token + "\n" for token in tokens if TOKEN_RE.match(token))
+        try:
+            handle = os.open(self.path, os.O_WRONLY | os.O_CREAT | how | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(text)
+        except OSError:
+            return False
+        return True
+
+    def read(self) -> List[str]:
+        """The notes of this turn, oldest first. Empty when the file is another turn's."""
+        lines = self._lines()
+        return lines[1:] if lines[:1] == [self.head] else []
+
+    def before(self) -> List[str]:
+        """The notes that are there, whichever turn made them: for the first look in a new turn."""
+        return self._lines()[1:]
+
+    def start(self, tokens: Iterable[str] = ()) -> bool:
+        """Begin the notes of this turn; what an earlier turn noted is gone."""
+        return self._write([self.head] + list(tokens), os.O_TRUNC)
+
+    def add(self, tokens: Iterable[str]) -> bool:
+        """Add notes to this turn. False when they could not be written down."""
+        tokens = [token for token in tokens if TOKEN_RE.match(token)]
+        if self._lines()[:1] != [self.head]:
+            return self.start(tokens)
+        return self._write(tokens, os.O_APPEND)
+
+
 def forget(env: dict, session_id: object) -> None:
     """Start the session's list again: after a compaction or /clear nothing given before is in front of Claude."""
     session = _name(session_id)
@@ -159,7 +234,7 @@ def sweep(env: dict, now: Optional[float] = None) -> None:
     for name in names:
         path = os.path.join(where, name)
         try:
-            if name.endswith((ENDING, LATEST)) and os.lstat(path).st_mtime < limit:
+            if name.endswith((ENDING, LATEST, TURN)) and os.lstat(path).st_mtime < limit:
                 os.unlink(path)
         except OSError:
             pass

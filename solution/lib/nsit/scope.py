@@ -6,7 +6,9 @@ Plain matching, no guessing:
             and everything below it, counted from the project's top. A pattern without a slash,
             like `*.sql` or `migrations`, matches that name at any depth.
   commands  the first words of a command: `npm test` matches `npm test --watch` and
-            `cd web && npm test`, and does not match `pnpm test` or `npm run test`.
+            `cd web && npm test`, and does not match `pnpm test` or `npm run test`. A `*` inside
+            a word is a wildcard (`npm install*`); a `*` on its own stands for any words, also
+            none (`git push * main`).
   tasks     a word or a short phrase in the person's message: `release` matches "releases" and
             "releasing" too.
 """
@@ -141,16 +143,48 @@ def _program(words: List[str]) -> List[str]:
     return words
 
 
-def commands_in(line: str, depth: int = 0) -> List[List[str]]:
+def _without_here_document(line: str, index: int) -> Tuple[str, int]:
+    """At a `<<` in `line`: the line without the text that is fed to the command, and where to read on."""
+    place = index + 2
+    if line[place:place + 1] == "<":  # <<< 'text': one word, read as a word
+        return line, place + 1
+    if line[place:place + 1] == "-":
+        place += 1
+    match = re.match(r"[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line[place:])
+    if not match:
+        return line, place
+    place += match.end()
+    first = line.find("\n", place)
+    if first < 0:
+        return line, place
+    rest = line[first + 1:].split("\n")
+    for number, text in enumerate(rest):
+        if text.strip() == match.group(2):
+            return line[:first + 1] + "\n".join(rest[number + 1:]), place
+    return line[:first], place  # never closed: all that follows is its text
+
+
+def commands_in(line: str, depth: int = 0, written: Optional[List[str]] = None) -> List[List[str]]:
     """Every simple command of a shell line, each as its list of words.
 
     A forgiving reading, made for matching and not for running: quotes are honoured, and
     `&&`, `||`, `;`, `|`, `&`, new lines, brackets, backticks and `$(` each start a new command.
+    The text of a here-document is not read as commands. A word that output is redirected to
+    (`> file`) is no word of the command: it is added to `written` when that list is given.
     """
     commands = []  # type: List[List[str]]
     words = []  # type: List[str]
     word = None  # type: Optional[str]
     index, end = 0, len(line)
+    target = [False]  # whether the word being read is where output is redirected to
+
+    def close_word() -> None:
+        if target[0]:
+            if written is not None:
+                written.append(word or "")
+            target[0] = False
+        else:
+            words.append(word or "")
 
     def close_command() -> None:
         found = _program(words)
@@ -162,10 +196,10 @@ def commands_in(line: str, depth: int = 0) -> List[List[str]]:
         if depth < 2 and name in _SHELLS:  # sh -c 'npm test'
             for place in range(1, len(found) - 1):
                 if _SHELL_C.match(found[place]):
-                    commands.extend(commands_in(found[place + 1], depth + 1))
+                    commands.extend(commands_in(found[place + 1], depth + 1, written))
                     break
         elif depth < 2 and name == "eval":
-            commands.extend(commands_in(" ".join(found[1:]), depth + 1))
+            commands.extend(commands_in(" ".join(found[1:]), depth + 1, written))
 
     while index < end:
         char = line[index]
@@ -191,14 +225,22 @@ def commands_in(line: str, depth: int = 0) -> List[List[str]]:
             index += 2
         elif char in " \t" or char in "<>":
             if word is not None and not (char in "<>" and word.isdigit()):  # the 2 of `2>` is no word
-                words.append(word)
+                close_word()
             word = None
             index += 1
+            if char == "<" and line[index:index + 1] == "<":
+                line, index = _without_here_document(line, index - 1)
+                end = len(line)
+            elif char == ">":
+                join = re.match(r"&(?:\d+|-)", line[index:])  # 2>&1 joins two outputs: no file is written
+                target[0] = join is None
+                index += join.end() if join else 0
         elif char in ";&|\n()`" or (char == "$" and line[index + 1:index + 2] == "("):
             if word is not None:
-                words.append(word)
+                close_word()
             word = None
-            close_command()
+            if not (char == "|" and target[0]) and not (char == "&" and line[index + 1:index + 2] == ">"):  # `>|`, `&>`
+                close_command()
             index += 2 if char == "$" else 1
         elif char == "#" and word is None:
             stop = line.find("\n", index)
@@ -207,22 +249,92 @@ def commands_in(line: str, depth: int = 0) -> List[List[str]]:
             word = (word or "") + char
             index += 1
     if word is not None:
-        words.append(word)
+        close_word()
     close_command()
     return commands
 
 
+def _starts_with(wanted: Sequence[str], words: Sequence[str], at: int = 0, place: int = 0) -> bool:
+    """Whether `words` from `place` on start with `wanted` from `at` on. A `*` on its own stands for any words, also none."""
+    while at < len(wanted):
+        if wanted[at] == "*":
+            return any(_starts_with(wanted, words, at + 1, later) for later in range(place, len(words) + 1))
+        if place >= len(words) or not fnmatch.fnmatchcase(words[place], wanted[at]):
+            return False
+        at, place = at + 1, place + 1
+    return True
+
+
 def command_matches(pattern: str, commands: Sequence[Sequence[str]]) -> bool:
     """Whether one of `commands` starts with the words of `pattern`. A `*` in the pattern is a wildcard."""
-    wanted = (commands_in(pattern) or [pattern.split()])[0]
-    if not wanted:
+    wanted = pattern.split() if "*" in pattern.split() else (commands_in(pattern) or [pattern.split()])[0]
+    if not wanted or wanted[0] == "*":
         return False
     for words in commands:
-        if len(words) < len(wanted):
+        if not words:
             continue
         first = words[0] if "/" in wanted[0] else os.path.basename(words[0])
-        if fnmatch.fnmatchcase(first, wanted[0]) and all(fnmatch.fnmatchcase(words[place], wanted[place]) for place in range(1, len(wanted))):
+        if fnmatch.fnmatchcase(first, wanted[0]) and _starts_with(wanted, words, 1, 1):
             return True
+    return False
+
+
+_TAKES_AWAY = frozenset("rm rmdir unlink shred mv".split())
+_CHANGES = frozenset("truncate touch mkdir chmod chown chgrp tee patch".split())
+_CHANGES_LAST = frozenset("cp install rsync ln scp".split())
+_CHANGES_IN_PLACE = frozenset("sed gsed perl ruby".split())
+_GIT_CHANGES = frozenset("rm mv checkout restore clean stash apply reset".split())
+
+
+def changed_by(commands: Sequence[Sequence[str]], redirected: Sequence[str], cwd: str) -> List[Tuple[str, bool]]:
+    """The words of a command line that plainly name what it writes, removes or moves.
+
+    Each comes with whether all that lies below it goes too (rm, mv, git checkout of a folder).
+    Plainly means: where output is redirected to, and the files that programs made for changing
+    files are pointed at (rm, mv, cp, tee, touch, sed -i, git rm and the like). What a script or
+    another program writes cannot be seen from the command line.
+    """
+    found = [(word, False) for word in redirected if word]
+    for words in commands:
+        name = os.path.basename(words[0])
+        named = [word for word in words[1:] if word and not word.startswith("-")]
+        if name in _TAKES_AWAY:
+            found += [(word, True) for word in named]
+        elif name in _CHANGES:
+            found += [(word, False) for word in named]
+        elif name in _CHANGES_LAST:
+            into = [word.split("=", 1)[1] for word in words[1:] if word.startswith("--target-directory=")]
+            into += [words[place + 1] for place in range(1, len(words) - 1) if words[place] == "-t"]
+            found += [(word, False) for word in into or named[-1:]]
+        elif name in _CHANGES_IN_PLACE:
+            if any(re.match(r"^-[A-Za-z]*i", word) or word.startswith("--in-place") for word in words[1:]):
+                found += [(word, False) for word in named if os.path.lexists(os.path.join(cwd, os.path.expanduser(word)))]  # not the script
+        elif name == "dd":
+            found += [(word[3:], False) for word in words[1:] if word.startswith("of=")]
+        elif name == "find":
+            if any(word in ("-delete", "-exec", "-execdir", "-ok") for word in words[1:]):
+                found += [(word, True) for word in named[:1]]
+        elif name == "git" and len(named) > 1 and named[0] in _GIT_CHANGES:
+            found += [(word, True) for word in named[1:]]
+    return found
+
+
+def touches(patterns: Sequence[str], relative_path: str, below_too: bool = False) -> bool:
+    """Whether changing `relative_path` changes files the patterns cover.
+
+    With `below_too` (the path is removed or moved with all it holds), a folder above the
+    covered files counts as well; "." is the project's own folder.
+    """
+    path = relative_path.strip("/")
+    if not path or path == ".":
+        return below_too and any(pattern.strip() for pattern in patterns)
+    if path_matches(patterns, path):
+        return True
+    if below_too:
+        for pattern in patterns:
+            text, anchored, _parts = path_parts(pattern)
+            if anchored and static_prefix(text).strip("/").startswith(path + "/"):
+                return True
     return False
 
 

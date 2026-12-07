@@ -582,5 +582,141 @@ class GitUntilTest(GitCase):
         self.assertIn("--until-tag: the tag v2.0 exists already", err)
 
 
+class BreaksTest(ProjectCase):
+    RULE = "Never edit generated/ by hand; change the schema and run make gen."
+
+    def guarded(self, *more):
+        code, out, err = self.nsit("add", "--id", "no-edits", "--rule", self.RULE, "--why", "The generator overwrites the files.", "--breaks-path", "generated/**", *more)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def test_an_entry_names_what_breaks_it(self):
+        out = self.guarded("--breaks-command", "npm run gen:clean", "--instead", "Run make gen.")
+        self.assertIn("breaks it: running `npm run gen:clean`; changing `generated/**`; that is held back once per session, and blocked from the first time it is done anyway", out)
+        text = self.read("no-edits")
+        self.assertIn('breaks_commands: ["npm run gen:clean"]\n', text)
+        self.assertIn('breaks_paths: ["generated/**"]\n', text)
+        self.assertIn('instead: "Run make gen."\n', text)
+        self.assertNotIn("block", text)
+        self.assertNotIn("broken", text)
+        # With no scope given, it applies where it can be broken.
+        self.assertIn("applies: scoped\n", text)
+        self.assertIn('paths: ["generated/**"]\n', text)
+        self.assertIn('commands: ["npm run gen:clean"]\n', text)
+
+    def test_what_breaks_it_is_not_where_it_applies(self):
+        code, _out, err = self.nsit("add", "--id", "pnpm", "--rule", "Install with pnpm.", "--why", WHY, "--task", "dependency", "--breaks-command", "npm install*")
+        self.assertEqual(code, 0, err)
+        text = self.read("pnpm")
+        self.assertIn('tasks: ["dependency"]\n', text)
+        self.assertNotIn("commands:", text.replace("breaks_commands:", ""))
+        self.assertEqual(self.nsit("add", "--rule", "Never push to main.", "--why", WHY, "--everywhere", "--breaks-command", "git push * main")[0], 0)
+
+    def test_block_turns_the_block_on_and_counts(self):
+        self.guarded()
+        code, out, err = self.nsit("update", "no-edits", "--block", today="2026-12-07")
+        self.assertEqual(code, 0, err)
+        self.assertIn("blocked: the plugin denies changing `generated/**` from now on, in every session; only the person can lift that", out)
+        text = self.read("no-edits")
+        for line in ("block: on\n", "block_since: 2026-12-07\n", 'block_why: "The person said the rule was broken again."\n', "broken: 1\n", "broken_last: 2026-12-07\n"):
+            self.assertIn(line, text)
+        self.assertEqual(self.nsit("update", "no-edits", "--block", today="2026-12-09")[0], 0)  # said again: counted again
+        text = self.read("no-edits")
+        self.assertIn("block_since: 2026-12-07\n", text)
+        self.assertIn("broken: 2\n", text)
+        self.assertIn("broken_last: 2026-12-09\n", text)
+
+    def test_an_entry_is_made_together_with_its_block(self):
+        out = self.guarded("--block", "--source", "CLAUDE.md")
+        self.assertIn("blocked: the plugin denies changing `generated/**`", out)
+        text = self.read("no-edits")
+        self.assertIn("block: on\n", text)
+        self.assertIn('source: "CLAUDE.md"\n', text)
+        self.assertIn("(blocked: changing `generated/**`)", self.nsit("list")[1])
+
+    def test_a_block_needs_an_action_to_deny(self):
+        self.add("Use tabs.")
+        code, _out, err = self.nsit("update", "use-tabs", "--block")
+        self.assertEqual(code, 2)
+        self.assertIn("--block needs the action that breaks the rule", err)
+        self.assertEqual(self.nsit("add", "--rule", "Use spaces.", "--why", WHY, "--everywhere", "--block")[0], 2)
+        self.assertEqual(self.nsit("update", "use-tabs", "--breaks-command", "* --tabs")[0], 2)
+        self.assertEqual(self.nsit("update", "use-tabs", "--breaks-command", "prettier --use-tabs*", "--block")[0], 0)
+        self.assertIn("block: on\n", self.read("use-tabs"))
+
+    def test_the_actions_can_be_replaced_or_taken_away(self):
+        self.guarded("--block")
+        self.assertEqual(self.nsit("update", "no-edits", "--breaks-path", "src/generated/**")[0], 0)
+        text = self.read("no-edits")
+        self.assertIn('breaks_paths: ["src/generated/**"]\n', text)
+        self.assertIn("block: on\n", text)
+        code, _out, err = self.nsit("update", "no-edits", "--no-breaks", "--block")
+        self.assertEqual(code, 2)
+        self.assertIn("--no-breaks cannot go together with", err)
+        self.assertEqual(self.nsit("update", "no-edits", "--no-breaks")[0], 0)
+        text = self.read("no-edits")
+        self.assertNotIn("breaks_", text)
+        self.assertNotIn("block", text)
+        self.assertIn("broken: 1\n", text)  # what happened stays
+        self.assertIn("status: active\n", text)
+
+    def test_unblock_lifts_the_block_and_keeps_the_rule(self):
+        self.guarded()
+        code, _out, err = self.nsit("unblock", "no-edits", "--why", "x")
+        self.assertEqual(code, 2)
+        self.assertIn("'no-edits' has no block", err)
+        self.nsit("update", "no-edits", "--block")
+        self.assertEqual(self.nsit("unblock", "no-edits")[0], 2)  # --why is required
+        self.assertEqual(self.nsit("unblock", "no-edits", "--why", "  ")[0], 2)
+        code, out, err = self.nsit("unblock", "no-edits", "--why", "Ada: the generator is gone.", today="2026-12-08")
+        self.assertEqual(code, 0, err)
+        self.assertIn("lifted the block of no-edits", out)
+        self.assertIn("changing `generated/**` is held back once per session again, as a reminder, and no longer denied", out)
+        text = self.read("no-edits")
+        for line in ("status: active\n", "block: off\n", "block_since: 2026-12-08\n", 'block_why: "Lifted: Ada: the generator is gone."\n', "broken: 1\n"):
+            self.assertIn(line, text)
+        self.assertEqual(self.nsit("unblock", "no-edits", "--why", "again")[0], 2)
+        self.assertEqual(self.nsit("unblock", "no-such-entry", "--why", "x")[0], 5)
+
+    def test_allow_changes_nothing_in_the_store(self):
+        self.guarded("--block")
+        before = self.read("no-edits")
+        code, out, _err = self.nsit("allow", "no-edits", "--why", "Ada: the generator is down today.")
+        self.assertEqual(code, 0)
+        self.assertIn("allowed for the rest of this turn: changing `generated/**` (entry no-edits)", out)
+        self.assertIn("the block stays on", out)
+        self.assertIn("only inside a Claude Code session", out)
+        self.assertEqual(self.read("no-edits"), before)
+        self.assertNotIn("only inside", self.nsit("allow", "no-edits", "--why", "x", env=dict(self.env, CLAUDECODE="1"))[1])
+        self.assertEqual(self.nsit("allow", "no-edits")[0], 2)
+
+    def test_a_new_rule_in_its_place_keeps_what_breaks_it_and_the_block(self):
+        self.guarded("--block", "--instead", "Run make gen.")
+        code, out, err = self.nsit("supersede", "no-edits", "--rule", "Generated files are changed through the schema only, with make gen-all.", "--why", "The generator moved.")
+        self.assertEqual(code, 0, err)
+        new = out.split()[1]
+        text = self.read(new)
+        for line in ('breaks_paths: ["generated/**"]\n', 'instead: "Run make gen."\n', "block: on\n", "broken: 1\n"):
+            self.assertIn(line, text)
+        self.assertIn("status: superseded\n", self.read("no-edits"))
+        code, out, err = self.nsit("supersede", new, "--rule", "Generated files may be patched by hand for hotfixes only.", "--why", "Ada.", "--no-breaks")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("block", self.read(out.split()[1]))
+
+    def test_a_secret_among_the_new_fields_is_refused(self):
+        secret = fake("ghp_", "0123456789abcdefghij", "0123456789ABCDEFGHIJ")
+        code, _out, err = self.nsit("add", "--rule", "No pushes by hand.", "--why", WHY, "--breaks-command", "git push*", "--instead", "Push with the token %s." % secret)
+        self.assertEqual(code, 4, err)
+        self.assertNotIn(secret, err)
+        self.assertEqual(self.nsit("add", "--rule", "No pushes by hand.", "--why", WHY, "--breaks-command", "git push " + fake("https", "://user", ":", secret, "@example.com/x"))[0], 4)
+        self.assertEqual(self.files(), [])
+
+    def test_a_block_written_by_hand_without_an_action_is_named_as_a_problem(self):
+        self.write(".never-say-it-twice/entries/odd.md", '---\nid: odd\nstatus: active\nrule: "R."\nwhy: "W."\nwho: "A"\nwhen: 2026-12-01\napplies: everywhere\nblock: on\nbroken: many\n---\n')
+        listed = self.nsit("list")[1]
+        self.assertIn("'block' is on, but no action is named", listed)
+        self.assertIn("'broken' must be a number", listed)
+
+
 if __name__ == "__main__":
     unittest.main()

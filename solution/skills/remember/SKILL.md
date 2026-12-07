@@ -1,6 +1,6 @@
 ---
 name: remember
-description: Record a decision, rule, habit or lesson of this project in its memory, so that later sessions know it without being told again. Use when the person agrees or decides something for the project (even in passing), says "from now on", "we always", "we never" or "leave X alone until Y", explains why something is done a certain way, corrects how you work, or when something failed and you found out how the project really works. Not for a request that is only about the task at hand, even when it says "always" or "never" ("this function should never return None"). Also use to change, replace or end an entry that is outdated, contradicted, marked stale, or whose condition has been met.
+description: Record a decision, rule, habit or lesson of this project in its memory, so that later sessions know it without being told again. Use when the person agrees or decides something for the project (even in passing), says "from now on", "we always", "we never" or "leave X alone until Y", explains why something is done a certain way, corrects how you work, says a rule was broken again ("you did it again"), or when a command failed and you found out how the project really works. Not for a request that is only about the task at hand, even when it says "always" or "never" ("this function should never return None"). Also use to change, replace or end an entry that is outdated, contradicted, marked stale, or whose condition has been met, and to turn on, or at the person's request lift, the block of a rule.
 ---
 
 # Keeping the project memory
@@ -56,6 +56,12 @@ nsit add --rule 'No deploys.' --why 'The audit is running.' \
          --command 'npm run deploy' --until 2026-12-11
 ```
 
+```bash
+nsit add --rule 'Never edit generated/ by hand; change the schema and run make gen.' \
+         --why 'The generator overwrites the files.' \
+         --breaks-path 'generated/**' --instead 'Run make gen.'
+```
+
 - `--rule`: the instruction in one sentence, worded as you would want to be told it next session. At most 200 characters.
 - `--why`: the reason, in the person's words where you can. If they gave none and the conversation does not show one, write `not stated`; don't invent a reason. At most 300 characters.
 - Where it applies. Pick the narrowest scope that is true; each of the first three can repeat.
@@ -64,7 +70,7 @@ nsit add --rule 'No deploys.' --why 'The audit is running.' \
   - `--task WORD`: a kind of work, in the word the person would use when asking for it, such as `release` or `migration`
   - `--everywhere`: only when it holds for all work in the project
 
-  A scoped entry is listed in one line at the start of every session, and given to you again the first time you read or change a matching file, run a matching command, or get a message with the task word. A matching command is held back once, so that you read the rule before it runs: run it again, changed if the rule asks for it.
+  A scoped entry is listed in one line at the start of every session, and given to you again the first time you read or change a matching file, run a matching command, or get a message with the task word. A matching command is held back once, so that you read the rule before it runs: run it again, changed if the rule asks for it. A `*` in `--command` works as in `--breaks-command` below.
 - When it ends. Always give an end for anything temporary, so a one-day remark does not become a permanent rule. Use the first form that fits:
   - `--until YYYY-MM-DD`: a day. When the person names a day or a length of time ("until Friday", "for two weeks", "till the end of the month"), work the date out from today's date and pass it alone, with no other words. The entry holds through that day, and the plugin ends it by itself after it. `nsit` answers with the weekday of the date: check it against what the person said, and if it is off, correct it with `nsit update <id> --until YYYY-MM-DD`.
   - A condition the plugin can check by itself, on this machine. It looks at the start of every session and at every message, ends the entry when the condition is met, and tells you:
@@ -77,7 +83,14 @@ nsit add --rule 'No deploys.' --why 'The audit is running.' \
   - `--until 'TEXT'`: anything else, in words, such as `'the client signs off'`. Only a person can tell when that has happened: when you learn that it has, end the entry with `nsit retire`.
 - `--when YYYY-MM-DD`: the day it was decided. Leave it out only when it is being decided now, in this conversation: it then defaults to today. When the person says it was decided earlier ("yesterday", "last week", "on Monday", "in the March planning"), work that day out from today's date and pass it; never let today's date stand for an earlier decision. For a vague time, pass the nearest day you can work out: seven days back for "last week", the first of the month for "in March".
 - `--who NAME`: who decided or said it. When the person tells you it came from someone else ("Marta decided…", "the client wants…"), pass that name and role: `--who 'Marta, team lead'`. Leave it out only when the person you are talking to decided it themselves; it then defaults to the git user.
-- `--source TEXT`: where it came from: `chat` (the default), `correction`, `failure`, or the file it was moved from.
+- `--source TEXT`: where it came from: `chat` (the default), `correction`, `failure`, or the file it was moved from, such as `CLAUDE.md`.
+- What breaks it, when the rule forbids an action. This is not the same as where it applies: a command a rule applies to is often the right one to run.
+  - `--breaks-command TEXT`: a command that breaks the rule when it runs, such as `'npm install*'` or `'git push * main'`. A `*` inside a word is a wildcard; a `*` on its own stands for any words, also none. Can repeat.
+  - `--breaks-path GLOB`: files that break the rule when they are changed, such as `'generated/**'`. Reading them stays allowed. Can repeat.
+  - `--instead TEXT`: what to do instead, in one sentence. It is shown when the action is stopped.
+  - `--block`: the rule was broken again; deny these actions from now on (see below).
+
+  With one of these and no `--path`, `--command`, `--task` or `--everywhere`, the entry applies where it can be broken.
 
 Put every value in single quotes. For an apostrophe inside a value, write `'\''`, or reword.
 
@@ -86,6 +99,52 @@ Put every value in single quotes. For an apostrophe inside a value, write `'\''`
 - exit 3, a duplicate or a lookalike: use `update` or `supersede` on the entry it names. Only when the two really are different rules, repeat the command with `--distinct-from <id>`.
 - exit 4, a secret: reword without the value (see below). Never work around this check.
 - exit 2, something is missing or too long: fix it and run the command again.
+
+## After something failed
+
+When a command fails because of how this project works (the wrong tool, a missing step, the wrong folder, a setting) and you find what works, record it, even though nobody typed a rule. The next session must not start with the same failure:
+
+```bash
+nsit add --source failure --command 'npm test' \
+         --rule 'Run the tests with pnpm test, never npm test.' \
+         --why 'npm cannot resolve the workspace packages; the lockfile is pnpm'\''s.'
+```
+
+- `--command`: the first words of the command that failed. The entry is then listed at the start of every session, and that command is held back once with the rule when it is about to run again.
+- `--rule`: what to do instead. `--why`: what was tried and why it fails here.
+- Record it when you know what works, not at the first error. A test that fails because of the code you are changing, a compile error, a typo in your own command: none of these says how the project works, so record nothing.
+
+The plugin asks about this in two places: next to the result of a failed command that looks like such a failure, and once at the end of a turn in which a command failed, did not work afterwards, and nothing was recorded. "Nothing to record" is a fine answer to both; then just go on.
+
+## When a rule keeps getting broken
+
+A rule that names what breaks it (`--breaks-command`, `--breaks-path`) is watched by the plugin:
+
+1. The first time the action comes up in a session, the call is held back once with the rule. Do what the rule says instead.
+2. If the action is done anyway, the plugin notes on the entry that the rule was broken (how often, which day) and turns its block on.
+3. From then on the action is denied every time, in every session. The index marks the entry `BLOCKED`.
+
+When the person says a rule was broken again ("you did it again", "I told you twice", "this is the third time"), turn the block on yourself, straight away, and tell them in one line:
+
+```bash
+nsit update never-edit-generated-by-hand --block
+```
+
+- An entry there is: `nsit update <id> --breaks-command '…' --block` or `--breaks-path '…'`. If it already names what breaks it, `nsit update <id> --block` is enough.
+- No entry yet, also when the rule is only written in `CLAUDE.md`: make the entry together with its block, `nsit add --rule '…' --why '…' --breaks-path '…' --instead '…' --block --source 'CLAUDE.md'`. Leave `CLAUDE.md` as it is.
+- Name the narrowest action that really is the breach. A block on `'git push*'` stops every push; `'git push * main'` stops the one that is forbidden. If no command or path stands for the breach (a style rule, for example), say so and record the correction without a block.
+
+## A block is the person's to lift
+
+When a call is denied because of a block, do what the entry says instead. Do not try another way to the same result: not another command, not a script, not editing the entry's file. If the blocked action is really needed, tell the person what is blocked and why, and ask.
+
+Only when the person's message asks for it:
+
+- `nsit allow <id> --why '…'`: lets the entry's action through for the rest of this turn; the block stays on.
+- `nsit unblock <id> --why '…'`: lifts the block. The rule still holds; its action is held back once per session again, as a reminder. `nsit update <id> --block` turns the block on again.
+- `nsit update`, `supersede` or `retire` on a blocked entry, when the person changes or ends the rule itself. `nsit update <id> --no-breaks` keeps the rule and stops watching for the action.
+
+In `--why`, say who asked. These commands go through only in a turn in which the person's message asks for them; in any other turn they are denied.
 
 ## When an entry has ended or gone stale
 
@@ -131,5 +190,6 @@ source: "chat"
 ```
 
 3. `applies` is `scoped` with one or more of `paths`, `commands` and `tasks` (each a list like `["a", "b"]`), or `everywhere` with none of them. `until` is words, or a day alone, like `"2026-12-20"`.
-4. To end an entry, set `status: retired` and add `ended: <date>` and `ended_why: "<reason>"`. To replace one, write the new file with `supersedes: <old id>`, and in the old file set `status: superseded`, `superseded_by: <new id>` and `ended: <date>`.
-5. The rule about secrets holds here too, and nothing checks it for you.
+4. Leave the lines `breaks_commands`, `breaks_paths`, `block`, `block_since`, `block_why`, `broken` and `broken_last` as they are: they say which action breaks the rule and whether it is blocked.
+5. To end an entry, set `status: retired` and add `ended: <date>` and `ended_why: "<reason>"`. To replace one, write the new file with `supersedes: <old id>`, and in the old file set `status: superseded`, `superseded_by: <new id>` and `ended: <date>`.
+6. The rule about secrets holds here too, and nothing checks it for you.

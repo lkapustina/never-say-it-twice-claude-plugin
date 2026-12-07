@@ -87,9 +87,13 @@ class HookCase(ProjectCase):
         self.hook_env = {"CLAUDE_PROJECT_DIR": self.root, "CLAUDE_PLUGIN_DATA": self.data, "PATH": ""}
         self.session = "0a1b2c3d-session-1"
         self.same_turn = False
+        self.turn_number = 1  # Claude Code gives every message of the person an id; all hooks of that turn carry it
 
     def call(self, event, **fields):
-        given = {"session_id": self.session, "cwd": self.root, "permission_mode": "default", "hook_event_name": event}
+        given = {
+            "session_id": self.session, "cwd": self.root, "permission_mode": "default", "hook_event_name": event,
+            "prompt_id": "0000aaaa-prompt-%d" % self.turn_number,
+        }
         given.update(fields)
         return json.dumps(given)
 
@@ -117,14 +121,55 @@ class HookCase(ProjectCase):
         from nsit import pre_tool_use
 
         extra = {"agent_id": tool_input.pop("agent_id")} if "agent_id" in tool_input else {}
-        stdin = self.call("PreToolUse", tool_name=tool, tool_input=tool_input, tool_use_id="toolu_01", **extra)
+        stdin = self.call("PreToolUse", tool_name=tool, tool_input=tool_input, tool_use_id=tool_input.pop("tool_use_id", "toolu_01"), **extra)
         return self._answer(pre_tool_use.run, stdin, "PreToolUse")
+
+    def after(self, tool, **tool_input):
+        """Run the PostToolUse hook for one tool call that has run. Returns the note for Claude, or ''."""
+        from nsit import post_tool_use
+
+        extra = {"agent_id": tool_input.pop("agent_id")} if "agent_id" in tool_input else {}
+        stdin = self.call("PostToolUse", tool_name=tool, tool_input=tool_input, tool_response={}, tool_use_id=tool_input.pop("tool_use_id", "toolu_01"), **extra)
+        return self._answer(post_tool_use.run, stdin, "PostToolUse").get("additionalContext", "")
 
     def says(self, prompt):
         """Run the UserPromptSubmit hook for one message. Returns the text added for Claude, or ''."""
         from nsit import user_prompt
 
+        self.turn_number += 1
         return self._answer(user_prompt.run, self.call("UserPromptSubmit", prompt=prompt), "UserPromptSubmit").get("additionalContext", "")
+
+    def failed(self, command, output="", code=1, **fields):
+        """Run the PostToolUseFailure hook for a Bash command that ended with `code`. Returns the note for Claude, or ''."""
+        from nsit import post_tool_use
+
+        given = dict(tool_name="Bash", tool_input={"command": command}, tool_use_id="toolu_01", error="Exit code %d\n%s" % (code, output), is_interrupt=False)
+        given.update(fields)
+        return self._answer(post_tool_use.run_failure, self.call("PostToolUseFailure", **given), "PostToolUseFailure").get("additionalContext", "")
+
+    def worked(self, command, **fields):
+        """Run the PostToolUse hook for a Bash command that ended with 0."""
+        from nsit import post_tool_use
+
+        response = {"stdout": "", "stderr": "", "interrupted": False}
+        stdin = self.call("PostToolUse", tool_name="Bash", tool_input={"command": command}, tool_response=response, tool_use_id="toolu_01", **fields)
+        return self._answer(post_tool_use.run, stdin, "PostToolUse")
+
+    def stops(self, active=False):
+        """Run the Stop hook. Returns what Claude is asked before the turn ends, or ''."""
+        from nsit import stop
+
+        stdin = self.call("Stop", stop_hook_active=active, last_assistant_message="Done.")
+        return self._answer(stop.run, stdin, "Stop").get("additionalContext", "")
+
+    def session_files(self):
+        """Everything the hooks keep about sessions: file name -> text."""
+        folder = os.path.join(self.data, "sessions")
+        found = {}
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                found[name] = handle.read()
+        return found
 
     def starts(self, source="startup", today=None):
         """Run the SessionStart hook. Returns the index."""

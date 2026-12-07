@@ -37,7 +37,7 @@ class Python38Test(unittest.TestCase):
 
     def test_only_the_standard_library_is_imported(self):
         allowed = {
-            "argparse", "datetime", "fnmatch", "json", "math", "os", "re", "shlex", "stat", "subprocess", "sys", "tempfile", "time",
+            "argparse", "datetime", "fnmatch", "hashlib", "json", "math", "os", "re", "shlex", "stat", "subprocess", "sys", "tempfile", "time",
             "typing", "unicodedata", "nsit",
         }
         for path in python_files():
@@ -88,7 +88,32 @@ class WiringTest(unittest.TestCase):
         (handler,) = group["hooks"]
         self.assertEqual(handler["type"], "command")  # plain pattern matching, no model call
         self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" user-prompt-submit')
-        self.assertEqual(sorted(hooks["hooks"]), ["PreToolUse", "SessionStart", "UserPromptSubmit"])
+        self.assertEqual(sorted(hooks["hooks"]), ["PostToolUse", "PostToolUseFailure", "PreToolUse", "SessionStart", "Stop", "UserPromptSubmit"])
+
+    def test_hooks_run_after_a_bash_command_and_before_a_turn_ends(self):
+        hooks = json.loads(self.read("hooks", "hooks.json"))
+        from nsit import guard
+
+        for event, name, tools in (
+            ("PostToolUseFailure", "post-tool-use-failure", ("Bash",)),  # what a failed command may teach
+            ("PostToolUse", "post-tool-use", ("Bash",) + guard.CHANGE_TOOLS),  # and whether a call that breaks a rule has run
+        ):
+            (group,) = hooks["hooks"][event]
+            self.assertEqual(group["matcher"], "|".join(tools))
+            (handler,) = group["hooks"]
+            self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" ' + name)
+        (group,) = hooks["hooks"]["Stop"]
+        self.assertNotIn("matcher", group)
+        (handler,) = group["hooks"]
+        self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" stop')
+
+    def test_the_guard_covers_every_tool_that_changes_a_file(self):
+        from nsit import guard
+
+        hooks = json.loads(self.read("hooks", "hooks.json"))
+        tools = hooks["hooks"]["PreToolUse"][0]["matcher"].split("|")
+        for tool in ("Bash",) + guard.CHANGE_TOOLS:
+            self.assertIn(tool, tools)
 
     def test_no_hook_makes_a_model_or_network_call(self):
         hooks = json.loads(self.read("hooks", "hooks.json"))
@@ -114,8 +139,10 @@ class WiringTest(unittest.TestCase):
             if os.path.basename(path) == "cli.py":  # asks for the git user name, nothing else
                 self.assertEqual(source.count('"git"'), 1, path)
                 self.assertIn('["git", "config", "user.name"]', source)
-            else:
-                self.assertNotIn('"git"', source, path)
+            else:  # the others may read the word git in a command line Claude wants to run, and start no program at all
+                self.assertNotIn("subprocess", source, path)
+                self.assertNotIn("os.system", source, path)
+                self.assertNotIn("popen", source.lower(), path)
 
     def test_the_hook_finds_the_command_it_approves(self):
         from nsit import approve

@@ -89,7 +89,12 @@ class CommandTest(unittest.TestCase):
             ("if npm test; then echo ok; fi", [["npm", "test"], ["echo", "ok"]]),
             ("x=$(npm test)", [["npm", "test"]]),
             ("/usr/bin/npm test # npm install", [["/usr/bin/npm", "test"]]),
-            ("npm test > out.txt", [["npm", "test", "out.txt"]]),
+            ("npm test > out.txt", [["npm", "test"]]),  # where output goes is no word of the command
+            ("npm test 2>&1 | tee log.txt", [["npm", "test"], ["tee", "log.txt"]]),
+            ("npm test &> out.log; echo x >| y", [["npm", "test"], ["echo", "x"]]),
+            ("cat > notes.txt <<'EOF'\nnpm install\nrm -rf /\nEOF\necho done", [["cat"], ["echo", "done"]]),
+            ("python3 - <<EOF\nimport os\nEOF", [["python3", "-"]]),
+            ("grep -c x <<< 'npm test'", [["grep", "-c", "x", "npm test"]]),
             ("", []),
             ("'never closed", [["never closed"]]),
         ):
@@ -112,7 +117,20 @@ class CommandTest(unittest.TestCase):
         ("npm", "/usr/local/bin/npm ci", True),
         ("rm -rf", "sudo rm -rf build", True),
         ("docker compose *", "docker compose up -d", True),
-        ("docker compose *", "docker compose", False),
+        ("docker compose *", "docker compose", True),  # a `*` on its own: any words, also none
+        ("npm install*", "npm install", True),
+        ("npm install*", "npm install lodash", True),
+        ("npm install*", "pnpm install", False),
+        ("npm i *", "npm i lodash", True),
+        ("npm i *", "npm init", False),
+        ("git push * main", "git push origin main", True),
+        ("git push * main", "git push -f origin main", True),
+        ("git push * main", "git push main", True),
+        ("git push * main", "git push origin feature", False),
+        ("git push * main", "git push origin main-backup", False),
+        ("git push * main", "git commit -m 'push to main'", False),
+        ("npm * test", "npm run test", True),
+        ("*", "ls", False),
         ("", "ls", False),
     )
 
@@ -133,6 +151,55 @@ class PathWordsTest(ProjectCase):
         self.assertEqual(words("cat users.ts", os.path.join(self.root, "src", "api")), ["src/api/users.ts"])
         self.assertEqual(words("npm test"), [])  # no file of that name here
         self.assertEqual(words("cat /etc/hosts ../outside.txt"), [])
+
+
+class ChangedTest(ProjectCase):
+    def changed(self, line):
+        redirected = []
+        commands = scope.commands_in(line, written=redirected)
+        return scope.changed_by(commands, redirected, self.root)
+
+    def test_where_output_is_redirected_to(self):
+        self.assertEqual(self.changed("echo hi > out.txt 2>&1"), [("out.txt", False)])
+        self.assertEqual(self.changed("npm test >> log/run.txt"), [("log/run.txt", False)])
+        self.assertEqual(self.changed("sh -c 'echo hi > inner.txt'"), [("inner.txt", False)])
+        self.assertEqual(self.changed("cat > generated/a.ts <<EOF\nexport {}\nEOF"), [("generated/a.ts", False)])
+        self.assertEqual(self.changed("npm test 2>&1"), [])
+        self.assertEqual(self.changed("sort < in.txt"), [])
+
+    def test_programs_made_for_changing_files(self):
+        self.write("src/a.txt", "x")
+        self.assertEqual(self.changed("rm -rf generated build"), [("generated", True), ("build", True)])
+        self.assertEqual(self.changed("mv a b"), [("a", True), ("b", True)])
+        self.assertEqual(self.changed("cp x y generated/"), [("generated/", False)])
+        self.assertEqual(self.changed("cp -t generated x y"), [("generated", False)])
+        self.assertEqual(self.changed("echo x | tee -a generated/a.ts"), [("generated/a.ts", False)])
+        self.assertEqual(self.changed("touch generated/new.ts && mkdir -p generated/deep"), [("generated/new.ts", False), ("generated/deep", False)])
+        self.assertEqual(self.changed("sed -i 's/a/generated/' src/a.txt"), [("src/a.txt", False)])  # the script is no file
+        self.assertEqual(self.changed("sed -n 's/a/b/p' src/a.txt"), [])
+        self.assertEqual(self.changed("dd if=/dev/zero of=generated/blob bs=1"), [("generated/blob", False)])
+        self.assertEqual(self.changed("find generated -name '*.ts' -delete"), [("generated", True)])
+        self.assertEqual(self.changed("git checkout -- generated/a.ts"), [("generated/a.ts", True)])
+        self.assertEqual(self.changed("git rm -r generated"), [("generated", True)])
+
+    def test_commands_that_only_read_change_nothing(self):
+        for line in ("cat generated/a.ts", "ls generated", "grep -r x generated", "cp generated/a.ts", "git status", "git checkout", "find generated -name x", "node build.js generated"):
+            self.assertEqual(self.changed(line), [] if not line.startswith("cp ") else [("generated/a.ts", False)], line)
+
+    def test_what_a_change_touches(self):
+        for patterns, path, below_too, expected in (
+            (["generated/**"], "generated/a.ts", False, True),
+            (["generated/**"], "generated", False, True),
+            (["generated/**"], "gen", False, False),
+            (["*.sql"], "db/x.sql", False, True),
+            (["src/generated/**"], "src", True, True),  # removed from above
+            (["src/generated/**"], "src", False, False),  # a file copied into src changes nothing below it
+            (["src/generated/**"], "src/other", True, False),
+            (["generated/**"], ".", True, True),
+            (["generated/**"], ".", False, False),
+            ([], ".", True, False),
+        ):
+            self.assertEqual(scope.touches(patterns, path, below_too), expected, "%s %s %s" % (patterns, path, below_too))
 
 
 class TaskTest(unittest.TestCase):

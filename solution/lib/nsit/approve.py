@@ -11,7 +11,9 @@ mode Claude Code ignores it for a command that writes.
 """
 import os
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+
+from . import scope
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUR_NSIT = os.path.join(PLUGIN_ROOT, "bin", "nsit")
@@ -112,6 +114,32 @@ def _first_on_path(name: str, path: str, cwd: str) -> Optional[str]:
 def _tries_nsit(line: str, ours: str) -> bool:
     """Whether a line that is more than one plain command has nsit as one of its commands."""
     return re.search(r"(?:^|[;&|(\n])\s*(?:nsit|[\"']?%s[\"']?)(?=\s|$)" % re.escape(ours), line.strip()) is not None
+
+
+def nsit_commands(line: str, ours: str = OUR_NSIT) -> List[List[str]]:
+    """Every nsit command of a shell line, each as its words: also one behind `&&`, in `sh -c '...'` or after `env`."""
+    return [words for words in scope.commands_in(line) if os.path.basename(words[0]) == "nsit" or _same_file(words[0], ours)]
+
+
+def action_of(words: List[str]) -> Tuple[str, str, Optional[str]]:
+    """What an nsit command does: (action, entry id, the folder --root names or None)."""
+    root = None  # type: Optional[str]
+    plain = []  # type: List[str]
+    place = 1
+    while place < len(words) and len(plain) < 2:
+        word = words[place]
+        if word == "--root" and not plain:
+            root = words[place + 1] if place + 1 < len(words) else ""
+            place += 2
+            continue
+        if word.startswith("--root=") and not plain:
+            root = word[len("--root="):]
+        elif not word.startswith("-"):
+            plain.append(word)
+        elif plain:
+            break  # the options of the action: the id stands before them
+        place += 1
+    return (plain[0] if plain else ""), (plain[1] if len(plain) > 1 else ""), root
 
 
 def decide(command: str, cwd: str, env: Dict[str, str], ours: str = OUR_NSIT) -> Optional[Dict[str, str]]:

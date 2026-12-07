@@ -263,5 +263,62 @@ class EndFieldsTest(unittest.TestCase):
         self.assertEqual(validate(entry(until_check="tag v2.0", status="expired", ended="2026-12-07", ended_why="Ended by the plugin: the tag v2.0 exists.")), [])
 
 
+class BreakFieldsTest(ProjectCase):
+    def entry(self, **fields):
+        values = dict(id="no-edits", rule="Never edit generated/ by hand.", why="W.", who="Ada", when="2026-12-01", breaks_paths=["generated/**"])
+        values.update(fields)
+        return Entry(**values)
+
+    def test_what_breaks_an_entry_and_its_block_are_written_and_read_back(self):
+        entry = self.entry(
+            breaks_commands=["npm install*", "git push * main"], instead="Run make gen.", block="on", block_since="2026-12-07",
+            block_why="Done again after the reminder in the same session.", broken="2", broken_last="2026-12-07",
+        )
+        self.store.save(entry)
+        text = self.read("no-edits")
+        for line in (
+            'breaks_commands: ["npm install*", "git push * main"]\n', 'breaks_paths: ["generated/**"]\n', 'instead: "Run make gen."\n', "block: on\n",
+            "block_since: 2026-12-07\n", 'block_why: "Done again after the reminder in the same session."\n', "broken: 2\n", "broken_last: 2026-12-07\n",
+        ):
+            self.assertIn(line, text)
+        self.assertIn("applies: everywhere\n", text)  # what breaks it is not where it applies
+        (loaded,), _unreadable = self.store.load()
+        self.assertEqual(loaded.problems, [])
+        self.assertEqual((loaded.breaks_commands, loaded.breaks_paths), (["npm install*", "git push * main"], ["generated/**"]))
+        self.assertTrue(loaded.guarded)
+        self.assertTrue(loaded.blocked)
+        self.assertEqual(loaded.times_broken, 2)
+        self.assertEqual(loaded.breaks_text(), "running `npm install*`, `git push * main`; changing `generated/**`")
+        self.assertEqual(format_entry(loaded), text)
+
+    def test_an_entry_without_them_is_written_as_before(self):
+        self.store.save(Entry(id="plain", rule="R.", why="W.", who="Ada", when="2026-12-01"))
+        text = self.read("plain")
+        for word in ("breaks", "block", "broken", "instead"):
+            self.assertNotIn(word, text)
+        (loaded,), _unreadable = self.store.load()
+        self.assertFalse(loaded.guarded)
+        self.assertFalse(loaded.blocked)
+        self.assertEqual(loaded.times_broken, 0)
+
+    def test_what_is_wrong_with_them(self):
+        self.assertEqual(validate(self.entry(block="on")), [])
+        self.assertEqual(validate(self.entry(block="off")), [])
+        self.assertIn("'block' must be 'on' or 'off'", validate(self.entry(block="yes")))
+        self.assertIn("'block' is on, but no action is named in breaks_commands or breaks_paths", validate(self.entry(block="on", breaks_paths=[])))
+        self.assertIn("'broken' must be a number", validate(self.entry(broken="twice")))
+        self.assertIn("'broken_last' must be a date like 2026-12-06", validate(self.entry(broken_last="yesterday")))
+        self.assertIn("'block_since' must be a date like 2026-12-06", validate(self.entry(block_since="7 Dec")))
+        self.assertIn("'instead' is 201 characters; keep it to 200", validate(self.entry(instead="x" * 201)))
+        self.assertIn("'breaks_paths' has 13 items; keep it to 12", validate(self.entry(breaks_paths=["a%d" % number for number in range(13)])))
+        self.assertFalse(self.entry(block="off").blocked)  # lifted by the person
+
+    def test_every_new_field_is_scanned_for_secrets(self):
+        entry = self.entry(breaks_commands=["cmd-word"], instead="instead-word", block_why="why-word", block="on", block_since="2026-12-07", broken="3", broken_last="2026-12-08")
+        texts = entry.texts()
+        for word in ("cmd-word", "generated/**", "instead-word", "why-word", "2026-12-07", "2026-12-08"):
+            self.assertIn(word, texts)
+
+
 if __name__ == "__main__":
     unittest.main()

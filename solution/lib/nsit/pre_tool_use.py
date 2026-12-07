@@ -1,12 +1,13 @@
 """PreToolUse hook: runs before Claude's Bash, file and search calls.
 
-Two jobs, each on its own, so that a fault in one never stops the other or the session:
+Three jobs, each on its own, so that a fault in one never stops the others or the session:
+  - an action that breaks a rule is held back once, and denied once the rule's block is on (guard.py);
   - the plugin's own `nsit` command is let through without a permission prompt (approve.py);
   - an entry that applies to this file or this command is brought up now (recall.py).
 """
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
-from . import approve, hookio, recall
+from . import approve, guard, hookio, recall
 
 
 def answer(call: dict, env: dict) -> Optional[Dict[str, str]]:
@@ -14,7 +15,16 @@ def answer(call: dict, env: dict) -> Optional[Dict[str, str]]:
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
         return None
     cwd = hookio.working_folder(call)
+    notes = []  # type: List[str]
     reply = {}  # type: Dict[str, str]
+    try:
+        guarded = guard.for_tool(tool, tool_input, cwd, call, env, hookio.project_root(call, env))
+    except Exception:
+        guarded = None
+    if guarded and guarded.get("permissionDecision") == "deny":
+        return guarded  # a deny is never softened by the jobs below
+    if guarded and guarded.get("additionalContext"):
+        notes.append(guarded["additionalContext"])
     if tool == "Bash":
         command = tool_input.get("command")
         if not isinstance(command, str):
@@ -25,15 +35,18 @@ def answer(call: dict, env: dict) -> Optional[Dict[str, str]]:
             approved = None
         if approved and "permissionDecision" in approved:
             return approved  # the plugin's own command: never held back
-        reply.update(approved or {})
+        if approved and approved.get("additionalContext"):
+            notes.append(approved["additionalContext"])
     try:
         recalled = recall.for_tool(tool, tool_input, cwd, call, env, hookio.project_root(call, env))
     except Exception:
         recalled = None
     if recalled:
-        if "additionalContext" in reply and "additionalContext" in recalled:
-            recalled["additionalContext"] = reply["additionalContext"] + "\n\n" + recalled["additionalContext"]
+        if recalled.get("additionalContext"):
+            notes.append(recalled.pop("additionalContext"))
         reply.update(recalled)
+    if notes:
+        reply["additionalContext"] = "\n\n".join(notes)
     return reply or None
 
 

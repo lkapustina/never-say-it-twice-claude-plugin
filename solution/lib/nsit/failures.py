@@ -1,0 +1,207 @@
+"""After a command fails: is there something to learn about how the project works?
+
+Claude Code runs the PostToolUseFailure hook when a Bash command ends with a non-zero exit code,
+and hands it the command line and the output. Most failures are no lesson: a search that finds
+nothing, a test that fails while the code is being fixed. Asking about each would be noise.
+So a failure is put in one of three groups, by plain pattern matching on what the hook is given:
+
+  an answer   the program is one whose exit code is an answer (grep, test, diff, ls, git diff ...),
+              or the output is the code's own report (failed tests, compiler, type and lint errors):
+              nothing is asked, now or later.
+  a lesson    the output says the command itself does not fit this project: command not found,
+              a missing script, an unknown option, a missing module, a lock file or a message that
+              names another tool ("use pnpm"), a service that is not running, a setting that is
+              missing. Claude is asked right away, once per program in a session, to record what
+              works once it knows.
+  unclear     everything else. Nothing is asked now. The failure is noted for the turn, and when
+              the turn ends without the same program having worked and without anything having
+              been recorded, the Stop hook asks once (stop.py).
+
+What is kept about a failure, in the session's files, is a hash of the program's name and
+first words ("npm test") and, when it is a plain word, the program's name. Never the command
+line and never its output: both can hold secrets.
+"""
+import hashlib
+import os
+import re
+from typing import List, Optional, Sequence, Tuple
+
+from . import scope
+
+# Programs whose exit code is an answer, or that only move about and print: their failing teaches nothing about the project.
+ANSWERS = frozenset(
+    """
+    grep egrep fgrep rg ag ack test [ [[ diff cmp comm which whereis type command hash ls stat find cat head tail wc file
+    pgrep pidof ps lsof ss true false exit return kill pkill killall sleep wait read echo printf cd pushd popd export set
+    unset source . : mkdir rm rmdir mv cp touch ln chmod chown tee date env pwd id whoami uname df du readlink realpath
+    basename dirname seq sort uniq cut tr awk sed xargs jq yq nc ping curl wget dig host nslookup timeout time nsit
+    """.split()
+)
+GIT_ANSWERS = frozenset(
+    "diff grep status log show ls-files rev-parse show-ref merge-base cat-file branch tag check-ignore ls-remote config describe blame remote reflog shortlog".split()
+)
+# Tools that do the same job: when the output of one names another, the project most likely uses the other.
+FAMILIES = (
+    frozenset("npm npx pnpm yarn bun".split()),
+    frozenset("pip pip3 poetry uv pipenv pdm conda".split()),
+    frozenset("python python3 py".split()),
+    frozenset("make just task".split()),
+    frozenset("mvn mvnw gradle gradlew".split()),
+    frozenset("jest vitest mocha".split()),
+    frozenset("pytest tox nox".split()),
+    frozenset("docker docker-compose podman".split()),
+)
+
+_PLAIN_WORD = re.compile(r"^[a-z][a-z0-9:_-]{0,30}$")
+_PLAIN_NAME = re.compile(r"^[a-z][a-z-]{0,23}[0-9]{0,2}$")
+_LESSON = re.compile(
+    r"""(?imx)
+        command\s+not\s+found | :\s+not\s+found\s*$ | is\s+not\s+recognized\s+as | no\s+such\s+(?:command|subcommand|task|target|recipe|script)
+      | unknown\s+(?:command|subcommand|option|flag|argument|script|target|task) | unrecogni[sz]ed\s+(?:option|argument|arguments|command|subcommand)
+      | invalid\s+(?:option|choice|command|subcommand) | illegal\s+option | missing\s+script | no\s+script\s+named | script\s+not\s+found
+      | ^\s*usage:\s | did\s+you\s+mean | no\s+rule\s+to\s+make\s+target | no\s+targets?\s+specified | permission\s+denied | operation\s+not\s+permitted
+      | not\s+a\s+git\s+repository | no\s+module\s+named | modulenotfounderror | cannot\s+find\s+(?:module|package) | err_module_not_found | module\s+not\s+found
+      | could\s+not\s+find\s+(?:a\s+|an\s+|the\s+)?(?:module|package|gem|crate|project|task|config|configuration|makefile|package\.json|pyproject|cargo\.toml|go\.mod)
+      | (?:is|are)\s+not\s+installed | please\s+install | needs?\s+to\s+be\s+installed | unsupported\s+engine | ebadengine | wrong\s+(?:node|python|ruby|java)\s+version
+      | requires?\s+(?:node|python|ruby|java|go|rust|php|npm|pnpm|yarn)\b
+      | \b(?:use|uses|using|run|try|with)\s+["'`]?(?:pnpm|yarn|bun|npm|npx|poetry|uv|pipenv|pdm|hatch|make|just|cargo|gradle|gradlew|mvn|mvnw|docker\s+compose|nx|turbo|tox|nox)\b
+      | err_pnpm | eusage | lock\s?file | packagemanager | only-allow | unsupported\s+url\s+type
+      | econnrefused | connection\s+refused | could\s+not\s+connect | cannot\s+connect | daemon\s+(?:is\s+)?not\s+running
+      | (?:environment|env)\s+variable\b.{0,80}\b(?:not\s+set|missing|required|undefined|unset) | missing\s+(?:required\s+)?(?:environment|env)\b | must\s+be\s+set
+      | no\s+(?:configuration|config)\s+(?:file\s+)?found | config(?:uration)?\s+file\b.{0,60}\bnot\s+found
+      | must\s+be\s+run\s+(?:from|in|as|inside|with) | \brun\s+.{1,40}\s+first\b | have\s+you\s+run | has\s+been\s+(?:removed|renamed|replaced)
+      | \buse\b.{0,60}\binstead\b | \binstead,?\s+(?:use|run|try)\b
+    """
+)
+# The code's own report. Read with capitals as written: "FAILED" is a test runner's word, "failed" is anybody's.
+_CODE = re.compile(
+    r"""(?mx)
+        \b\d+\s+(?:failed|failing|failures?|errors?|problems?)\b | \bFAILED\b | \bFAIL\b | ^---\s+FAIL | \bAssertionError\b | \b[Aa]ssertion\s+failed
+      | \b[Ee]xpected\b.{0,120}\b(?:[Rr]eceived|but\s+(?:got|was)|to\s+(?:be|equal|have|match|contain)|[Aa]ctual)\b | \berror\s+TS\d+ | \berror\[E\d+\]
+      | \b(?:SyntaxError|TypeError|ReferenceError|NameError|ValueError|KeyError|AttributeError|IndexError|ZeroDivisionError|RuntimeError|NullPointerException)\b
+      | ^\S+:\d+:\d+:\s+(?:error|warning)\b | ^\S+\.\w+:\d+:\s+error\b | ^\S+\.\w+\(\d+,\d+\):\s+error\b | \bpanic:\s | \bTraceback\s+\(most\s+recent
+      | \b[Cc]ompilation\s+(?:failed|error) | \bcannot\s+find\s+symbol\b | ✖\s+\d+\s+problems?
+    """
+)
+MOST_TEXT = 20000
+
+ASK = (
+    "Project memory (never-say-it-twice): this command failed in a way that may say how this project really works "
+    "(the wrong tool, a missing step, the wrong folder, a setting). Once you know what works instead, record it, so that the "
+    "next session does not start with the same failure: `nsit add --source failure --command '<the first words of the "
+    "command that failed>' --rule '<what to do instead>' --why '<why the first one fails in this project>'`. "
+    "If the code was at fault, or it was a one-off, record nothing."
+)
+ASK_AT_THE_END = (
+    "Asked once by the never-say-it-twice plugin, before this turn ends: %s failed in this turn and did not work afterwards, "
+    "and nothing was recorded in the project memory since. If a failure showed how this project really works (the wrong "
+    "tool, a missing step, the wrong folder, a setting) and you know what works instead, record it now with the "
+    "`never-say-it-twice:remember` skill: `nsit add --source failure --command '<the first words of the command that "
+    "failed>' --rule '<what to do instead>' --why '<why the first one fails here>'`. If there is nothing to record (the "
+    "code was at fault, a one-off, or the memory already has it), that is a fine answer: record nothing. Either way, end "
+    "the turn by giving the person your answer once more as you gave it, with one line added only if you recorded "
+    "something; do not mention this question. You will not be asked again."
+)
+
+
+class Failed(object):
+    """One program of a command line, as it is kept: a hash, and its name when that is a plain word."""
+
+    def __init__(self, text: str, name: str) -> None:
+        self.hash = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+        self.name = name if _PLAIN_NAME.match(name) else ""
+
+    def token(self) -> str:
+        return "fail:" + self.hash + (":" + self.name if self.name else "")
+
+
+def programs(command: str) -> List[Failed]:
+    """The programs of a command line whose failing could be a lesson, each with its first plain words ("npm run build")."""
+    found = []  # type: List[Failed]
+    seen = set()
+    for words in scope.commands_in(command):
+        name = os.path.basename(words[0])
+        if not name or name in ANSWERS:
+            continue
+        first = []  # type: List[str]
+        for word in words[1:3]:
+            if not _PLAIN_WORD.match(word):
+                break
+            first.append(word)
+        if name == "git" and first[:1] and first[0] in GIT_ANSWERS:
+            continue
+        text = " ".join([name] + first)
+        if text not in seen:
+            seen.add(text)
+            found.append(Failed(text, name))
+    return found
+
+
+def _names_another_tool(output: str, names: Sequence[str]) -> bool:
+    for family in FAMILIES:
+        ours = [name for name in names if name in family]
+        if not ours:
+            continue
+        for other in family - set(ours):
+            if re.search(r"(?<![\w.-])%s(?![\w-])" % re.escape(other), output):
+                return True
+    return False
+
+
+def kind(output: str, command: str) -> str:
+    """Which group a failure belongs to: 'answer', 'lesson' or 'unclear'."""
+    found = programs(command)
+    if not found:
+        return "answer"
+    output = output[:MOST_TEXT]
+    code = re.match(r"\s*Exit code (\d+)", output)
+    if code and code.group(1) in ("126", "127"):
+        return "lesson"  # the shell could not start the program at all
+    names = [os.path.basename(words[0]) for words in scope.commands_in(command)]
+    if _LESSON.search(output) or _names_another_tool(output, names):
+        return "lesson"
+    return "answer" if _CODE.search(output) else "unclear"
+
+
+def open_failures(notes: Sequence[str]) -> List[Tuple[str, str]]:
+    """From the notes of a turn: the failures (hash, name) that no later run of the same program made good,
+    and after which nothing was recorded."""
+    last = {}  # type: dict
+    order = []  # type: List[str]
+    for note in notes:
+        parts = note.split(":")
+        if note == "rec":
+            last.clear()
+            del order[:]
+        elif parts[0] == "fail" and len(parts) >= 2:
+            if parts[1] not in last:
+                order.append(parts[1])
+            last[parts[1]] = parts[2] if len(parts) > 2 else ""
+        elif parts[0] == "ok" and len(parts) == 2 and parts[1] in last:
+            del last[parts[1]]
+            order.remove(parts[1])
+    return [(found, last[found]) for found in order]
+
+
+def names_text(failures: Sequence[Tuple[str, str]]) -> str:
+    """'`npm` and one other command': the failed programs in words, without anything of their command lines."""
+    names = []  # type: List[str]
+    for _hash, name in failures:
+        if name and name not in names:
+            names.append(name)
+    unnamed = sum(1 for _hash, name in failures if not name)
+    parts = ["`%s`" % name for name in names[:4]]
+    rest = unnamed + max(0, len(names) - 4)
+    if rest:
+        parts.append(("%d other command%s" if parts else "%d command%s") % (rest, "" if rest == 1 else "s"))
+    return " and ".join([", ".join(parts[:-1]), parts[-1]]) if len(parts) > 1 else (parts[0] if parts else "a command")
+
+
+def is_a_write(words: Optional[Sequence[str]]) -> bool:
+    """Whether these words of an nsit command record something: after that, earlier failures are settled."""
+    for word in (words or [])[1:]:
+        if word in ("add", "update", "supersede"):
+            return True
+        if not word.startswith("-"):
+            return False
+    return False

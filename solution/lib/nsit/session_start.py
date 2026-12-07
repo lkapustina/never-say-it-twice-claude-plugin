@@ -50,8 +50,10 @@ KEEPING = (
     "When the person decides or agrees something, states a rule or a habit, sets a temporary restriction, or corrects "
     "how you work, and a later session would need to know it, record it right away with the `" + SKILL + "` skill: "
     "what, why, who, where it applies and until when. A request that is only about the task at hand is not an entry, "
-    "even when it says \"always\" or \"never\". When an entry stops being true, change or end it with the same "
-    "skill. Entries live only in the store: do not copy them into CLAUDE.md."
+    "even when it says \"always\" or \"never\". When a command failed because of how this project works and you "
+    "found what works, record that too. When the person says a rule was broken again, turn that rule's block on. "
+    "When an entry stops being true, change or end it with the same skill; an entry marked BLOCKED is changed only "
+    "when the person asks for it. Entries live only in the store: do not copy them into CLAUDE.md."
 )
 
 
@@ -66,10 +68,18 @@ def line(entry: Entry) -> str:
     if entry.scoped:
         text += "[%s] " % entry.scope_text()
     text += "%s Why: %s" % (_sentence(entry.rule), _sentence(entry.why))
+    if entry.instead:
+        text += " Instead: %s" % _sentence(entry.instead)
     if entry.until:
         text += " Until: %s" % _sentence(entry.until)
         if until.ends_by_itself(entry):
             text += " The plugin ends it then."
+    if entry.blocked:
+        count = entry.times_broken
+        broken = " (broken %d time%s%s)" % (count, "" if count == 1 else "s", ", last on " + entry.broken_last if entry.broken_last else "") if count else ""
+        text += " BLOCKED: %s is denied by the plugin%s." % (entry.breaks_text(), broken)
+    elif entry.guarded:
+        text += " Breaks it: %s%s." % (entry.breaks_text(), " (the person lifted its block)" if entry.block == "off" else "")
     return text + " (%s, %s; id: %s)" % (entry.who, entry.when, entry.id)
 
 

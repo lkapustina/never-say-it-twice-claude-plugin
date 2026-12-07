@@ -119,9 +119,10 @@ def for_tool(tool: str, tool_input: dict, cwd: str, call: dict, env: dict, root:
         command = tool_input.get("command")
         if not isinstance(command, str):
             return None
-        commands = scope.commands_in(command)
+        redirected = []  # type: List[str]
+        commands = scope.commands_in(command, written=redirected)
         stop = [entry for entry in entries if any(scope.command_matches(pattern, commands) for pattern in entry.commands)]
-        named = scope.path_words(commands, root, cwd)
+        named = scope.path_words(commands + [[">"] + redirected], root, cwd)
         tell = [entry for entry in entries if entry not in stop and any(scope.path_matches(entry.paths, path) for path in named)]
         what = "the files this command names"
     elif tool in FILE_TOOLS:

@@ -153,6 +153,47 @@ class WithPythonTest(WrapperCase):
         self.assertIn("record it with the `never-say-it-twice:remember` skill", said["additionalContext"])
         self.assertEqual(self.hook("user-prompt-submit", hook_event_name="UserPromptSubmit", prompt="Fix the header."), {})
 
+    def test_the_hooks_ask_about_a_failed_command(self):
+        failed = dict(hook_event_name="PostToolUseFailure", prompt_id="p-1", tool_name="Bash", is_interrupt=False)
+        asked = self.hook("post-tool-use-failure", tool_input={"command": "npm test"}, error="Exit code 1\nError: this workspace uses pnpm", **failed)
+        self.assertEqual(asked["hookEventName"], "PostToolUseFailure")
+        self.assertIn("nsit add --source failure --command", asked["additionalContext"])
+        self.assertEqual(self.hook("post-tool-use-failure", tool_input={"command": "make build"}, error="Exit code 2\nError 1", **failed), {})
+        self.assertEqual(self.hook("post-tool-use-failure", tool_input={"command": "grep x y"}, error="Exit code 1", **failed), {})
+        worked = dict(hook_event_name="PostToolUse", prompt_id="p-1", tool_name="Bash", tool_response={"stdout": "", "stderr": ""})
+        self.assertEqual(self.hook("post-tool-use", tool_input={"command": "pnpm test"}, **worked), {})
+        stop = self.hook("stop", hook_event_name="Stop", prompt_id="p-1", stop_hook_active=False)
+        self.assertEqual(sorted(stop), ["additionalContext", "hookEventName"])
+        self.assertEqual(stop["hookEventName"], "Stop")
+        self.assertIn("`npm` and `make` failed in this turn", stop["additionalContext"])
+        self.assertEqual(self.hook("stop", hook_event_name="Stop", prompt_id="p-1", stop_hook_active=True), {})
+        self.assertEqual(self.hook("stop", hook_event_name="Stop", prompt_id="p-1", stop_hook_active=False), {})
+        with open(os.path.join(self.root, "plugin-data", "sessions", "session-1.turn")) as handle:
+            self.assertRegex(handle.read(), r"^turn:p-1\nfail:[0-9a-f]{16}:npm\nfail:[0-9a-f]{16}:make\nasked\n$")
+
+    def test_the_hook_blocks_what_breaks_a_rule_until_the_person_lifts_it(self):
+        code, _out, err = self.sh(NSIT, "add", "--id", "no-edits", "--rule", "Never edit generated/ by hand.", "--why", WHY, "--breaks-path", "generated/**", "--instead", "Run make gen.", "--block")
+        self.assertEqual(code, 0, err)
+        file = os.path.join(self.project, "generated", "api.ts")
+        edit = dict(hook_event_name="PreToolUse", tool_name="Edit", tool_input={"file_path": file, "old_string": "a", "new_string": "b"})
+        said = self.hook("user-prompt-submit", hook_event_name="UserPromptSubmit", prompt_id="p-1", prompt="Fix the typo in the generated client.")
+        self.assertEqual(said, {})
+        denied = self.hook("pre-tool-use", prompt_id="p-1", **edit)
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIn("Rule: Never edit generated/ by hand.\nWhy: " + WHY + "\nInstead: Run make gen.\n", denied["permissionDecisionReason"])
+        unblock = dict(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "nsit unblock no-edits --why 'Ada said so.'"})
+        self.assertEqual(self.hook("pre-tool-use", prompt_id="p-1", **unblock)["permissionDecision"], "deny")
+        said = self.hook("user-prompt-submit", hook_event_name="UserPromptSubmit", prompt_id="p-2", prompt="Yes, lift the block.")
+        self.assertIn("`nsit unblock <id> --why '...'` lifts the block", said["additionalContext"])
+        self.assertEqual(self.hook("pre-tool-use", prompt_id="p-2", **unblock)["permissionDecision"], "allow")
+        code, _out, err = self.sh(NSIT, "unblock", "no-edits", "--why", "Ada said so.")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.hook("pre-tool-use", prompt_id="p-2", **edit), {})  # lifted at the person's word in this turn
+        reminder = self.hook("pre-tool-use", prompt_id="p-9", session_id="session-2", **edit)  # a reminder again in a later session, once
+        self.assertIn("as a reminder", reminder["permissionDecisionReason"])
+        os.utime(os.path.join(self.root, "plugin-data", "sessions", "session-2.held.last"), (1, 1))  # a turn later
+        self.assertEqual(self.hook("pre-tool-use", prompt_id="p-9", session_id="session-2", **edit), {})
+
     def test_an_unknown_hook_does_nothing(self):
         self.assertEqual(self.sh(RUN, "some-later-hook"), (0, "", ""))
         self.assertEqual(self.sh(RUN), (0, "", ""))
@@ -247,6 +288,10 @@ class WithoutPythonTest(WrapperCase):
         self.assertEqual(self.sh(RUN, "pre-tool-use", python=False, stdin=call), (0, "", ""))
         said = json.dumps({"cwd": self.project, "session_id": "s", "prompt": "From now on, use pnpm."})
         self.assertEqual(self.sh(RUN, "user-prompt-submit", python=False, stdin=said), (0, "", ""))
+        failed = json.dumps({"cwd": self.project, "session_id": "s", "tool_name": "Bash", "tool_input": {"command": "npm test"}, "error": "Exit code 127"})
+        self.assertEqual(self.sh(RUN, "post-tool-use-failure", python=False, stdin=failed), (0, "", ""))
+        self.assertEqual(self.sh(RUN, "post-tool-use", python=False, stdin=failed), (0, "", ""))
+        self.assertEqual(self.sh(RUN, "stop", python=False, stdin=json.dumps({"cwd": self.project, "session_id": "s"})), (0, "", ""))
 
 
 @unittest.skipUnless(SHELLS, "needs sh")

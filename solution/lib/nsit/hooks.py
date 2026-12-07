@@ -24,4 +24,16 @@ def main(argv: Sequence[str]) -> int:
         from . import user_prompt
 
         return user_prompt.run(_stdin(), os.environ, sys.stdout)
+    if name == "post-tool-use-failure":
+        from . import post_tool_use
+
+        return post_tool_use.run_failure(_stdin(), os.environ, sys.stdout)
+    if name == "post-tool-use":
+        from . import post_tool_use
+
+        return post_tool_use.run(_stdin(), os.environ, sys.stdout)
+    if name == "stop":
+        from . import stop
+
+        return stop.run(_stdin(), os.environ, sys.stdout)
     return 0  # a hook this version does not know: do nothing, let the session go on

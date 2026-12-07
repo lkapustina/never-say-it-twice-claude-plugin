@@ -32,6 +32,18 @@ condition the plugin can check by itself, on this machine:
 
 `paths_to_come` lists the `paths` that matched no file when the entry was written: the entry is
 about files yet to come, so those are not reported as stale.
+
+An entry can name the actions that break it. That is not the same as where it applies: a command
+a rule applies to is often the right one to run.
+
+    breaks_commands: ["npm install*"]    running this breaks the rule
+    breaks_paths: ["generated/**"]       changing these files breaks the rule
+    instead: "Run pnpm install."         what to do instead
+    block: on                            the plugin denies these actions ("off": the person lifted it)
+    block_since: 2026-12-07
+    block_why: "Done again after the reminder in the same session."
+    broken: 2                            how often the rule was broken
+    broken_last: 2026-12-07              and on which day last
 """
 import datetime
 import json
@@ -46,12 +58,14 @@ ENTRIES_DIR = "entries"
 
 STATUSES = ("active", "superseded", "retired", "expired")
 LIST_FIELDS = ("paths", "commands", "tasks")  # where the entry applies
-MORE_LISTS = ("paths_to_come",)
-TEXT_FIELDS = ("rule", "why", "who", "until", "until_check", "source", "ended_why")
-PLAIN_FIELDS = ("id", "status", "when", "applies", "supersedes", "superseded_by", "updated", "ended")
+BREAK_LISTS = ("breaks_commands", "breaks_paths")  # the actions that break the entry
+MORE_LISTS = ("paths_to_come",) + BREAK_LISTS
+TEXT_FIELDS = ("rule", "why", "who", "until", "until_check", "source", "ended_why", "instead", "block_why")
+PLAIN_FIELDS = ("id", "status", "when", "applies", "supersedes", "superseded_by", "updated", "ended", "block", "block_since", "broken", "broken_last")
+BLOCKS = ("", "on", "off")
 
 # Entries stay short: these are the most characters each text may have.
-LIMITS = {"rule": 200, "why": 300, "who": 80, "until": 200, "until_check": 160, "source": 120, "ended_why": 300}
+LIMITS = {"rule": 200, "why": 300, "who": 80, "until": 200, "until_check": 160, "source": 120, "ended_why": 300, "instead": 200, "block_why": 200}
 MAX_ITEMS = 12
 MAX_ITEM_LENGTH = 120
 MAX_FILE_BYTES = 64 * 1024
@@ -143,6 +157,14 @@ class Entry(object):
         self.until = ""
         self.until_check = ""
         self.paths_to_come = []  # type: List[str]
+        self.breaks_commands = []  # type: List[str]
+        self.breaks_paths = []  # type: List[str]
+        self.instead = ""
+        self.block = ""
+        self.block_since = ""
+        self.block_why = ""
+        self.broken = ""
+        self.broken_last = ""
         self.source = ""
         self.supersedes = ""
         self.superseded_by = ""
@@ -162,6 +184,29 @@ class Entry(object):
     def scoped(self) -> bool:
         return bool(self.paths or self.commands or self.tasks)
 
+    @property
+    def guarded(self) -> bool:
+        """Whether the entry names an action that breaks it."""
+        return bool(self.breaks_commands or self.breaks_paths)
+
+    @property
+    def blocked(self) -> bool:
+        """Whether the plugin denies those actions."""
+        return self.block == "on" and self.guarded
+
+    @property
+    def times_broken(self) -> int:
+        return int(self.broken) if self.broken.isdigit() else 0
+
+    def breaks_text(self) -> str:
+        """The actions that break the entry, in words: 'running `npm install*`; changing `generated/**`'."""
+        parts = []
+        if self.breaks_commands:
+            parts.append("running " + ", ".join("`%s`" % item for item in self.breaks_commands))
+        if self.breaks_paths:
+            parts.append("changing " + ", ".join("`%s`" % item for item in self.breaks_paths))
+        return "; ".join(parts)
+
     def scope_text(self) -> str:
         """Where the entry applies, in words: 'everywhere' or 'paths: a, b; commands: c'."""
         parts = ["%s: %s" % (name, ", ".join(getattr(self, name))) for name in LIST_FIELDS if getattr(self, name)]
@@ -170,6 +215,7 @@ class Entry(object):
     def texts(self) -> List[str]:
         """Every piece of text the entry holds, for the secret scan."""
         found = [self.id, self.status, self.when, self.supersedes, self.superseded_by, self.updated, self.ended]
+        found += [self.block, self.block_since, self.broken, self.broken_last]
         found += [getattr(self, name) for name in TEXT_FIELDS]
         for name in LIST_FIELDS + MORE_LISTS:
             found += getattr(self, name)
@@ -252,7 +298,7 @@ def validate(entry: Entry) -> List[str]:
             problems.append("'%s' is empty" % name)
     if not is_date(entry.when):
         problems.append("'when' must be a date like 2026-12-06")
-    for name in ("updated", "ended"):
+    for name in ("updated", "ended", "block_since", "broken_last"):
         if getattr(entry, name) and not is_date(getattr(entry, name)):
             problems.append("'%s' must be a date like 2026-12-06" % name)
     for name in TEXT_FIELDS:
@@ -267,6 +313,12 @@ def validate(entry: Entry) -> List[str]:
             problems.append("'%s' has %d items; keep it to %d" % (name, len(items), MAX_ITEMS))
         if any(len(item) > MAX_ITEM_LENGTH for item in items):
             problems.append("an item in '%s' is longer than %d characters" % (name, MAX_ITEM_LENGTH))
+    if entry.block not in BLOCKS:
+        problems.append("'block' must be 'on' or 'off'")
+    elif entry.block == "on" and not entry.guarded:
+        problems.append("'block' is on, but no action is named in breaks_commands or breaks_paths")
+    if entry.broken and not (entry.broken.isdigit() and len(entry.broken) <= 6):
+        problems.append("'broken' must be a number")
     if entry.applies and entry.applies not in ("everywhere", "scoped"):
         problems.append("'applies' must be 'everywhere' or 'scoped'")
     elif entry.applies == "everywhere" and entry.scoped:
@@ -299,7 +351,14 @@ def format_entry(entry: Entry) -> str:
     if entry.until_check:
         lines.append("until_check: " + _quoted(entry.until_check))
     lines.append("source: " + _quoted(entry.source))
-    for name in ("supersedes", "superseded_by", "updated", "ended"):
+    if entry.instead:
+        lines.append("instead: " + _quoted(entry.instead))
+    for name in ("block", "block_since"):
+        if getattr(entry, name):
+            lines.append("%s: %s" % (name, getattr(entry, name)))
+    if entry.block_why:
+        lines.append("block_why: " + _quoted(entry.block_why))
+    for name in ("broken", "broken_last", "supersedes", "superseded_by", "updated", "ended"):
         if getattr(entry, name):
             lines.append("%s: %s" % (name, getattr(entry, name)))
     if entry.ended_why:

@@ -1,0 +1,114 @@
+"""PostToolUseFailure and PostToolUse hooks: what a failed command may teach, and whether a rule was broken.
+
+Claude Code runs PostToolUseFailure when a Bash command ends with a non-zero exit code (the
+hook is given the command line and, as `error`, "Exit code N" and the output), and PostToolUse
+when it ends with zero. failures.py decides whether a failure is worth a question.
+
+PostToolUse also runs after Edit, Write and NotebookEdit. A call that guard.py let through
+although it breaks a rule, after the reminder, is counted here, once it has really run.
+
+  after a failure   a failure that reads like a lesson gets a note for Claude, once per program
+                    in a session; that one and an unclear one are noted for the turn.
+  after a success   a program that failed earlier in the turn and works now is settled; so is
+                    everything before an `nsit` command that recorded something.
+
+Nothing of the command line or of the output is kept: see failures.py.
+"""
+import re
+from typing import Optional
+
+from . import approve, failures, guard, hookio
+from .shown import Shown, Turn
+
+
+def _turn(call: dict, env: dict) -> Turn:
+    return Turn(env, call.get("session_id"), call.get("prompt_id"))
+
+
+def after_failure(call: dict, env: dict) -> Optional[str]:
+    """The note for Claude after a failed Bash command, or None."""
+    tool_input = call.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    output = call.get("error")
+    if call.get("tool_name") != "Bash" or not isinstance(command, str) or call.get("is_interrupt"):
+        return None
+    group = failures.kind(output if isinstance(output, str) else "", command)
+    if group == "answer":
+        return None
+    found = failures.programs(command)
+    agent = call.get("agent_id")
+    if not agent:  # the question at the end of the turn goes to the main conversation only
+        _turn(call, env).add([program.token() for program in found])
+    if group != "lesson":
+        return None
+    asked = Shown(env, call.get("session_id"), agent, kind="fails")
+    new = [program.hash for program in found if program.hash not in asked.ids()]
+    if not new or not asked.add(new):
+        return None
+    return failures.ASK
+
+
+def after_success(call: dict, env: dict) -> None:
+    """A program that works now settles its earlier failure in this turn."""
+    tool_input = call.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if call.get("tool_name") != "Bash" or not isinstance(command, str) or call.get("agent_id"):
+        return
+    turn = _turn(call, env)
+    waiting = set(found for found, _name in failures.open_failures(turn.read()))
+    if not waiting:
+        return
+    if any(failures.is_a_write(words) for words in approve.nsit_commands(command)):
+        turn.add(["rec"])
+        return
+    settled = ["ok:" + program.hash for program in failures.programs(command) if program.hash in waiting]
+    if settled:
+        turn.add(settled)
+
+
+def _broken(call: dict, env: dict) -> Optional[str]:
+    """The note for Claude when the call that just ran broke a rule after the reminder."""
+    try:
+        return guard.after_tool(call, env, hookio.project_root(call, env))
+    except Exception:
+        return None
+
+
+def _started(call: dict) -> bool:
+    """Whether a failed Bash command ran at all: 126 and 127 mean the shell could not start it."""
+    output = call.get("error")
+    code = re.match(r"\s*Exit code (\d+)", output) if isinstance(output, str) else None
+    return call.get("tool_name") == "Bash" and not call.get("is_interrupt") and code is not None and code.group(1) not in ("126", "127")
+
+
+def run_failure(stdin_text: str, env: dict, out) -> int:
+    try:
+        call = hookio.given(stdin_text)
+        texts = []
+        try:
+            texts.append(after_failure(call, env))
+        except Exception:  # one job's fault never costs the other
+            pass
+        if _started(call):
+            texts.append(_broken(call, env))
+        text = "\n\n".join(found for found in texts if found)
+        if text:
+            hookio.answer(out, "PostToolUseFailure", {"additionalContext": text})
+    except Exception:  # the session goes on as if this hook were not there
+        pass
+    return 0
+
+
+def run(stdin_text: str, env: dict, out) -> int:
+    try:
+        call = hookio.given(stdin_text)
+        try:
+            after_success(call, env)
+        except Exception:
+            pass
+        text = _broken(call, env)
+        if text:
+            hookio.answer(out, "PostToolUse", {"additionalContext": text})
+    except Exception:
+        pass
+    return 0

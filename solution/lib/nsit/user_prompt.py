@@ -1,6 +1,9 @@
 """UserPromptSubmit hook: runs when the person sends a message, before Claude reads it.
 
-Four jobs, each on its own:
+Five jobs, each on its own:
+  - the notes of the last turn are dropped and a new turn begins. When the message asks to lift a
+    block, to allow a blocked action or to change a blocked entry, that is noted for this turn:
+    only then does guard.py let the `nsit` command for it through;
   - an entry whose day has passed or whose condition is met is ended, and Claude is told (until.py);
   - an entry whose task words are in the message is brought up now (recall.py);
   - when the message reads as if an entry's condition in words has happened, Claude is asked to
@@ -9,11 +12,12 @@ Four jobs, each on its own:
 What is added goes next to the message; the message itself is never changed or stopped.
 """
 import datetime
+import re
 from typing import List, Optional
 
 from . import hookio, nudge, recall, secretscan, until
 from .session_start import line
-from .shown import Shown
+from .shown import Shown, Turn
 from .store import Entry, Store
 
 MOST_CHARS = 20000  # of a very long message, only the start is looked at
@@ -28,6 +32,71 @@ HAPPENED = (
     "happened, and ask the person if you cannot tell. If it has, end the entry with `nsit retire <id> --why '...'` and tell "
     "the person in one line. If it has not, leave the entry as it is.\n%s"
 )
+
+
+GRANT = (
+    "Project memory (never-say-it-twice): this message may ask to lift a block, to allow a blocked action, or to change "
+    "or end a rule that is in the way. %s (its block is on, or it held a call back in this session):\n%s\n"
+    "Only if the person's message asks for it, and only for the entry they mean: `nsit allow <id> --why '...'` lets a "
+    "blocked entry's action through for the rest of this turn (the block stays on); `nsit unblock <id> --why '...'` lifts "
+    "the block; `nsit update`, `supersede` and `retire` change or end the entry. These commands go through in this turn "
+    "only. Do no more than the message asks: \"lift the block\" is `nsit unblock`, not the end of the rule. If the "
+    "message is about something else, leave the entries as they are."
+)
+# The message speaks of a block or of allowing something: every blocked entry may be meant.
+_LIFT = re.compile(
+    r"""(?ix)(?<![A-Za-z])(?:
+        unblock(?:ed|ing)?
+      | (?:lift|remove|drop|clear|undo|turn\s+off|switch\s+off|disable|end|stop|cancel|suspend|pause|get\s+rid\s+of)\s+(?:the\s+|that\s+|this\s+|your\s+|its\s+|a\s+)?
+        (?:[a-z-]+\s+)?(?:block|ban|blocking|restriction|rule|guard|entry)
+      | (?:block|ban|restriction|rule|entry)\s+(?:can\s+go|(?:is|are)\s+(?:lifted|off|over|gone|obsolete|outdated|wrong|no\s+longer)
+          |no\s+longer\s+(?:applies|holds)|does(?:n['’]?t|\s+not)\s+(?:apply|hold))
+      | (?:i|we)\s+(?:allow|permit|approve|authori[sz]e|grant) | allow(?:ed)?\s+(?:it|this|that|the|yourself|you|to) | permission\s+(?:granted|to)
+      | you\s+(?:may|can|are\s+allowed\s+to|have\s+(?:my\s+)?permission) | (?:it(?:['’]s|\s+is)|that(?:['’]s|\s+is))\s+(?:fine|ok|okay|allowed)\s+(?:to|this|now|for)
+      | (?:make|as|grant|is)\s+an?\s+exception | exception\s+(?:for|to|from)\s+(?:the|this|that)\s+(?:rule|block|ban) | override\s+(?:the|this|that|it)
+      | (?:just\s+)?this\s+(?:once|one\s+time|time\s+only) | for\s+once
+      | (?:do|run|push|edit|change|install|commit|merge|deploy|delete|go\s+ahead)(?![A-Za-z])[^.!?\n]{0,40}?(?<![A-Za-z])(?:anyway|all\s+the\s+same|regardless)
+      | (?:retire|end|drop|delete|remove|forget|scrap|change|update|replace|rewrite|supersede|reword)\s+(?:the\s+|that\s+|this\s+)?(?:[a-z-]+\s+)?(?:rule|entry)
+    )(?![A-Za-z])"""
+)
+# A short yes: it answers what Claude asked after a block stopped it in the turn before.
+_YES = re.compile(
+    r"(?i)^\W*(?:yes|yep|yeah|yup|y|ok|okay|sure|fine|go\s+ahead|go\s+for\s+it|do\s+it|do\s+that|please\s+do|proceed|allowed|approved|granted|confirmed|agreed|i\s+agree|i\s+confirm)(?![A-Za-z])"
+)
+_NO = re.compile(r"(?i)(?<![A-Za-z])(?:no|not|don['’]?t|never|stop|wait|cancel)(?![A-Za-z])|n['’]t(?![A-Za-z])")
+MOST_YES_CHARS = 200
+
+
+def asks_to_lift(prompt: str) -> bool:
+    return _LIFT.search(prompt) is not None
+
+
+def says_yes(prompt: str) -> bool:
+    return len(prompt) <= MOST_YES_CHARS and _YES.match(prompt) is not None and not _NO.search(prompt)
+
+
+def _new_turn(prompt: str, call: dict, env: dict, root: str) -> Optional[str]:
+    """Begin the notes of this turn. When the message asks for it, note which blocked entries may be lifted or allowed."""
+    turn = Turn(env, call.get("session_id"), call.get("prompt_id"))
+    before = turn.before()
+    if not turn.start():
+        return None
+    reminded = Shown(env, call.get("session_id"), kind="held").ids()  # the entries that held a call back in this session
+    blocked = [entry for entry in Store(root).load()[0] if entry.status == "active" and entry.guarded and (entry.blocked or entry.id in reminded)]
+    if not blocked:
+        return None
+    if asks_to_lift(prompt):
+        meant = blocked
+    elif says_yes(prompt):
+        stopped = set(note[len("denied:"):] for note in before if note.startswith("denied:"))
+        meant = [entry for entry in blocked if entry.id in stopped]
+    else:
+        meant = []
+    if not meant or not turn.add(["grant:" + entry.id for entry in meant]):
+        return None
+    known = secretscan.project_secrets(root, env)
+    lines = [line(entry) if not secretscan.scan_all(entry.texts(), known) else "- (id: %s)" % entry.id for entry in meant]
+    return GRANT % ("This entry is in the way" if len(meant) == 1 else "These entries are in the way", "\n".join(lines))
 
 
 def _ended(root: str, env: dict, today: str) -> Optional[str]:
@@ -65,6 +134,7 @@ def answer(call: dict, env: dict, today: Optional[datetime.date] = None) -> Opti
     root = hookio.project_root(call, env)
     day = today or datetime.date.today()
     jobs = (
+        lambda: _new_turn(prompt, call, env, root),
         lambda: _ended(root, env, day.isoformat()),
         lambda: recall.for_prompt(prompt, call, env, root),
         lambda: _happened(prompt, call, env, root),

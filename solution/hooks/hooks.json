@@ -1,5 +1,5 @@
 {
-  "description": "never-say-it-twice: shows the project's memory to Claude when a session starts, ends an entry whose end has come, marks entries whose paths are gone, brings an entry up when Claude touches what it is about, reminds Claude to record a decision, and lets the plugin's own nsit command run without a permission prompt",
+  "description": "never-say-it-twice: shows the project's memory to Claude when a session starts, ends an entry whose end has come, marks entries whose paths are gone, brings an entry up when Claude touches what it is about, holds back and then blocks an action that breaks a rule, asks Claude to record what a failed command taught, reminds Claude to record a decision, and lets the plugin's own nsit command run without a permission prompt",
   "hooks": {
     "SessionStart": [
       {
@@ -30,6 +30,41 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" pre-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" post-tool-use-failure",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" post-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" stop",
             "timeout": 10
           }
         ]
