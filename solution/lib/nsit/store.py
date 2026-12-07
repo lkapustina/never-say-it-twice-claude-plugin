@@ -17,6 +17,21 @@ An entry is a block of `key: value` lines between two `---` lines, then optional
 
 Text values are written as JSON strings and lists as JSON arrays, which is valid YAML too.
 The reader is forgiving, so entries written by hand (bare text, comma-separated lists) load as well.
+
+An entry ends in one of three ways, and keeps its file: `superseded` (a new entry replaced it),
+`retired` (someone ended it) or `expired` (the plugin ended it because its `until` was reached).
+Each has `ended: <day>`; the last two say why in `ended_why`.
+
+`until` is a day (2026-12-20: the entry holds through that day) or words. `until_check` is a
+condition the plugin can check by itself, on this machine:
+
+    until_check: "branch redesign @3f2a1bc9d0e1"   the branch is merged into the main branch, or is gone
+    until_check: "tag v2.0"                        the tag exists
+    until_check: "path docs/api-v2.md"             the file or folder exists
+    until_check: "gone src/legacy"                 the file or folder is gone
+
+`paths_to_come` lists the `paths` that matched no file when the entry was written: the entry is
+about files yet to come, so those are not reported as stale.
 """
 import datetime
 import json
@@ -29,18 +44,23 @@ from typing import List, Optional, Tuple
 STORE_DIR = ".never-say-it-twice"
 ENTRIES_DIR = "entries"
 
-STATUSES = ("active", "superseded", "retired")
-LIST_FIELDS = ("paths", "commands", "tasks")
-TEXT_FIELDS = ("rule", "why", "who", "until", "source", "ended_why")
+STATUSES = ("active", "superseded", "retired", "expired")
+LIST_FIELDS = ("paths", "commands", "tasks")  # where the entry applies
+MORE_LISTS = ("paths_to_come",)
+TEXT_FIELDS = ("rule", "why", "who", "until", "until_check", "source", "ended_why")
 PLAIN_FIELDS = ("id", "status", "when", "applies", "supersedes", "superseded_by", "updated", "ended")
 
 # Entries stay short: these are the most characters each text may have.
-LIMITS = {"rule": 200, "why": 300, "who": 80, "until": 200, "source": 120, "ended_why": 300}
+LIMITS = {"rule": 200, "why": 300, "who": 80, "until": 200, "until_check": 160, "source": 120, "ended_why": 300}
 MAX_ITEMS = 12
 MAX_ITEM_LENGTH = 120
 MAX_FILE_BYTES = 64 * 1024
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+CHECK_KINDS = ("branch", "tag", "path", "gone")
+_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/+@-]{0,99}$")
+_TAG_RE = re.compile(r"^[A-Za-z0-9_*?][A-Za-z0-9._/+@*?-]{0,99}$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{7,16}$")
 _LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)$")
 _SLUG_SKIP = frozenset("a an the to of in on for and or with is are be".split())
 _SLUG_NO_END = frozenset("this that it its do does not no if when then so than by at from as into".split())
@@ -71,6 +91,42 @@ def is_date(text: str) -> bool:
     return True
 
 
+def inside_path(text: str) -> Optional[str]:
+    """`text` as a plain path below the project's top, with forward slashes. None when it is not one."""
+    path = text.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.rstrip("/")
+    if not path or path.startswith(("/", "~", "-")) or re.match(r"^[A-Za-z]:", path):
+        return None
+    if any(part in ("", ".", "..") for part in path.split("/")) or any(ord(char) < 32 for char in path):
+        return None
+    return path
+
+
+def parse_check(text: str) -> Optional[Tuple[str, str, str]]:
+    """An `until_check` value as (kind, name, commit). None when it is not one this version can check.
+
+    The commit, for a branch only, is where the branch stood when the entry was written. It is how
+    "the branch is gone" is told apart from "this copy of the repository never had the branch".
+    """
+    kind, _space, rest = text.strip().partition(" ")
+    rest = rest.strip()
+    if kind not in CHECK_KINDS or not rest:
+        return None
+    if kind in ("path", "gone"):
+        path = inside_path(rest)
+        return (kind, path, "") if path and len(path) <= 150 else None
+    name, _space, commit = rest.partition(" @")
+    if kind == "tag":
+        return (kind, rest, "") if _TAG_RE.match(rest) and ".." not in rest else None
+    if not _REF_RE.match(name) or ".." in name or "@{" in name or name.endswith(("/", ".", ".lock")):
+        return None
+    if commit and not _COMMIT_RE.match(commit):
+        return None
+    return kind, name, commit
+
+
 class Entry(object):
     """One thing the project agreed on: the rule, why, who, when, where it applies, until when."""
 
@@ -85,6 +141,8 @@ class Entry(object):
         self.commands = []  # type: List[str]
         self.tasks = []  # type: List[str]
         self.until = ""
+        self.until_check = ""
+        self.paths_to_come = []  # type: List[str]
         self.source = ""
         self.supersedes = ""
         self.superseded_by = ""
@@ -113,7 +171,7 @@ class Entry(object):
         """Every piece of text the entry holds, for the secret scan."""
         found = [self.id, self.status, self.when, self.supersedes, self.superseded_by, self.updated, self.ended]
         found += [getattr(self, name) for name in TEXT_FIELDS]
-        for name in LIST_FIELDS:
+        for name in LIST_FIELDS + MORE_LISTS:
             found += getattr(self, name)
         found += [value for _key, value in self.extra]
         found.append(self.body)
@@ -172,7 +230,7 @@ def parse_entry(text: str) -> Tuple[Optional[Entry], List[str]]:
             problems.append("'%s' is there twice" % key)
             continue
         seen.add(key)
-        if key in LIST_FIELDS:
+        if key in LIST_FIELDS or key in MORE_LISTS:
             setattr(entry, key, _as_list(_decode(raw)))
         elif key in TEXT_FIELDS or key in PLAIN_FIELDS:
             setattr(entry, key, _as_text(_decode(raw)))
@@ -201,7 +259,9 @@ def validate(entry: Entry) -> List[str]:
         length = len(getattr(entry, name))
         if length > LIMITS[name]:
             problems.append("'%s' is %d characters; keep it to %d" % (name, length, LIMITS[name]))
-    for name in LIST_FIELDS:
+    if entry.until_check and parse_check(entry.until_check) is None:
+        problems.append("'until_check' must be 'branch NAME', 'tag NAME', 'path PATH' or 'gone PATH'")
+    for name in LIST_FIELDS + MORE_LISTS:
         items = getattr(entry, name)
         if len(items) > MAX_ITEMS:
             problems.append("'%s' has %d items; keep it to %d" % (name, len(items), MAX_ITEMS))
@@ -232,10 +292,12 @@ def format_entry(entry: Entry) -> str:
         "when: " + entry.when,
         "applies: " + ("scoped" if entry.scoped else "everywhere"),
     ]
-    for name in LIST_FIELDS:
+    for name in LIST_FIELDS + MORE_LISTS:
         if getattr(entry, name):
             lines.append("%s: %s" % (name, json.dumps(getattr(entry, name), ensure_ascii=False)))
     lines.append("until: " + _quoted(entry.until))
+    if entry.until_check:
+        lines.append("until_check: " + _quoted(entry.until_check))
     lines.append("source: " + _quoted(entry.source))
     for name in ("supersedes", "superseded_by", "updated", "ended"):
         if getattr(entry, name):

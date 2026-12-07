@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -125,12 +126,12 @@ class HookCase(ProjectCase):
 
         return self._answer(user_prompt.run, self.call("UserPromptSubmit", prompt=prompt), "UserPromptSubmit").get("additionalContext", "")
 
-    def starts(self, source="startup"):
+    def starts(self, source="startup", today=None):
         """Run the SessionStart hook. Returns the index."""
         from nsit import session_start
 
         out = io.StringIO()
-        self.assertEqual(session_start.run(self.call("SessionStart", source=source), self.hook_env, out), 0)
+        self.assertEqual(session_start.run(self.call("SessionStart", source=source), self.hook_env, out, today), 0)
         return out.getvalue()
 
     def path(self, relative):
@@ -145,3 +146,42 @@ class HookCase(ProjectCase):
                 with open(os.path.join(folder, name), encoding="utf-8") as handle:
                     found[name] = handle.read()
         return found
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class GitCase(HookCase):
+    """A project that is a git repository with one commit on main, and hooks that can find git."""
+
+    FILES = {"src/api/users.js": "users\n", "src/api/orders.js": "orders\n", "src/web/format.js": "format\n", "docs/guide.md": "guide\n"}
+
+    def setUp(self):
+        HookCase.setUp(self)
+        self.git_env = {
+            "PATH": os.environ["PATH"], "HOME": self.root, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
+            "GIT_AUTHOR_NAME": "Ada Example", "GIT_AUTHOR_EMAIL": "ada@example.com",
+            "GIT_COMMITTER_NAME": "Ada Example", "GIT_COMMITTER_EMAIL": "ada@example.com",
+        }
+        self.env = dict(self.git_env, USER="tester")
+        self.hook_env["PATH"] = os.environ["PATH"]
+        self.hook_env["HOME"] = self.root
+        self.git("init", "-q")
+        self.git("symbolic-ref", "HEAD", "refs/heads/main")
+        for relative, text in self.FILES.items():
+            self.write(relative, text)
+        self.commit("first")
+
+    def git(self, *argv):
+        done = subprocess.run(["git"] + list(argv), cwd=self.root, env=self.git_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(done.returncode, 0, "git %s: %s" % (" ".join(argv), done.stderr))
+        return done.stdout.strip()
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def branch_with_work(self, name, relative="src/web/new.js"):
+        """A branch with one commit of its own, left behind on main."""
+        self.git("checkout", "-q", "-b", name)
+        self.write(relative, "new\n")
+        self.commit("work on " + name)
+        self.git("checkout", "-q", "main")

@@ -3,11 +3,12 @@
 Claude Code adds what a SessionStart hook prints to Claude's context. It caps that text at
 10,000 characters, so the index stays under BUDGET and says how many entries it left out.
 """
+import datetime
 import os
 import shlex
-from typing import List, Tuple
+from typing import List, Optional, Sequence, Tuple
 
-from . import hookio, secretscan, shown
+from . import hookio, secretscan, shown, stale, until
 from .store import ENTRIES_DIR, STORE_DIR, Entry, Store
 
 BUDGET = 9000
@@ -23,11 +24,33 @@ SCOPED = (
     "Each of these applies only to the paths, commands or kind of work in its brackets. Leave it out of other work. "
     "You are given the entry again the first time you touch what it is about."
 )
+ENDED = (
+    "## Ended at the start of this session\n"
+    "The plugin ended what is listed here, because its \"Until\" was reached. It no longer applies: do not follow it. "
+    "Tell the person in one line. If it should still hold, add it again with a new end."
+)
+NOT_ENDED = (
+    "- `%s` has reached its \"Until\" (%s) and no longer applies, but its file could not be changed (%s). "
+    "Tell the person, so they can fix or remove the file."
+)
+STALE_MARK = " Stale: see \"Needs attention\"."
+STALE = (
+    "- Stale: these entries are about paths that match no file any more. For each, give the entry the paths its files "
+    "have now with `nsit update <id> --path '...'` (the scope you pass replaces the old one, so repeat what should stay), "
+    "or end it with `nsit retire <id> --why '...'` if the rule has no place any more. Tell the person which you did."
+)
+CLAUDE_MD_GONE = (
+    "- `%s` names paths that are no longer there: %s. Propose an edit of that file to the person, and make it only "
+    "when they agree; the plugin never changes it."
+)
+MOST_NOTES = 6  # of each kind; the rest are counted
+MOST_STALE = 10
 KEEPING = (
     "## Keeping the memory\n"
     "When the person decides or agrees something, states a rule or a habit, sets a temporary restriction, or corrects "
     "how you work, and a later session would need to know it, record it right away with the `" + SKILL + "` skill: "
-    "what, why, who, where it applies and until when. When an entry stops being true, change or end it with the same "
+    "what, why, who, where it applies and until when. A request that is only about the task at hand is not an entry, "
+    "even when it says \"always\" or \"never\". When an entry stops being true, change or end it with the same "
     "skill. Entries live only in the store: do not copy them into CLAUDE.md."
 )
 
@@ -45,10 +68,24 @@ def line(entry: Entry) -> str:
     text += "%s Why: %s" % (_sentence(entry.rule), _sentence(entry.why))
     if entry.until:
         text += " Until: %s" % _sentence(entry.until)
+        if until.ends_by_itself(entry):
+            text += " The plugin ends it then."
     return text + " (%s, %s; id: %s)" % (entry.who, entry.when, entry.id)
 
 
-def render(entries: List[Entry], unreadable: List[Tuple[str, str]], withheld: List[Tuple[str, List[str]]], budget: int = BUDGET) -> str:
+def _counted(lines: List[str], most: int = MOST_NOTES) -> List[str]:
+    return lines[:most] + (["- And %d more of the same kind." % (len(lines) - most)] if len(lines) > most else [])
+
+
+def render(
+    entries: List[Entry],
+    unreadable: List[Tuple[str, str]],
+    withheld: List[Tuple[str, List[str]]],
+    budget: int = BUDGET,
+    ended: Sequence[until.Ended] = (),
+    outdated: Sequence[Tuple[Entry, List[stale.Finding]]] = (),
+    gone: Sequence[Tuple[str, stale.Finding]] = (),
+) -> str:
     """The text Claude gets: active entries, newest first, everywhere-rules before scoped ones."""
     notes = []
     for entry_id, kinds in withheld:
@@ -58,9 +95,26 @@ def render(entries: List[Entry], unreadable: List[Tuple[str, str]], withheld: Li
         )
     for name, problem in unreadable:
         notes.append("- Not loaded: %s %s. Tell the person." % (name, problem))
-    tail = ("\n\n## Needs attention\n" + "\n".join(notes) if notes else "") + "\n\n" + KEEPING
+    notes += [NOT_ENDED % (item.entry.id, item.reason, item.problem) for item in ended if item.problem]
+    stale_lines = []
+    for entry, findings in outdated:
+        paths = ", ".join(finding.text() for finding in findings[:4]) + (" and %d more" % (len(findings) - 4) if len(findings) > 4 else "")
+        stale_lines.append("  - `%s`: %s" % (entry.id, paths))
+    if stale_lines:
+        more = ["  - and %d more: `nsit list` shows every entry" % (len(stale_lines) - MOST_STALE)] if len(stale_lines) > MOST_STALE else []
+        notes.append("\n".join([STALE] + stale_lines[:MOST_STALE] + more))
+    for name in sorted(set(name for name, _finding in gone)):
+        paths = [finding.text() for source, finding in gone if source == name]
+        listed = ", ".join(paths[:8]) + (" and %d more" % (len(paths) - 8) if len(paths) > 8 else "")
+        notes.append(CLAUDE_MD_GONE % (name, listed))
+    done = _counted(
+        ['- "%s" Ended because %s. (%s, %s; id: %s)' % (item.entry.rule, item.reason, item.entry.who, item.entry.when, item.entry.id) for item in ended if not item.problem]
+    )
+    tail = ("\n\n" + ENDED + "\n" + "\n".join(done) if done else "")
+    tail += ("\n\n## Needs attention\n" + "\n".join(notes) if notes else "") + "\n\n" + KEEPING
     if not entries:
         return HEADER + "\n\n" + EMPTY + tail
+    marked = set(entry.id for entry, _findings in outdated)
 
     newest_first = sorted(entries, key=lambda entry: (entry.when, entry.id), reverse=True)
     everywhere = [entry for entry in newest_first if not entry.scoped]
@@ -73,7 +127,7 @@ def render(entries: List[Entry], unreadable: List[Tuple[str, str]], withheld: Li
     for title, group in (("## Everywhere", everywhere), ("## Only where stated\n" + SCOPED, scoped)):
         section = ""
         for entry in group:
-            text = "\n" + line(entry)
+            text = "\n" + line(entry) + (STALE_MARK if entry.id in marked else "")
             if len(body) + len(section) + len(text) + len(title) + 2 > room:
                 break
             section += text
@@ -117,10 +171,11 @@ def _start_again(call: dict, env: dict) -> None:
         pass
 
 
-def run(stdin_text: str, env: dict, out) -> int:
+def run(stdin_text: str, env: dict, out, today: Optional[str] = None) -> int:
     given = hookio.given(stdin_text)
     root = hookio.project_root(given, env)
-    entries, unreadable = Store(root).load()
+    store = Store(root)
+    entries, unreadable = store.load()
     known = secretscan.project_secrets(root, env)
     listed = []  # type: List[Entry]
     withheld = []  # type: List[Tuple[str, List[str]]]
@@ -132,7 +187,20 @@ def run(stdin_text: str, env: dict, out) -> int:
             withheld.append((entry.id, kinds))
         else:
             listed.append(entry)
-    out.write(render(listed, unreadable, withheld) + "\n")
+    ended = []  # type: List[until.Ended]
+    try:  # entries whose day has passed or whose condition is met end here, before the index is made
+        ended = until.end_reached(store, listed, env, today or datetime.date.today().isoformat(), known)
+    except Exception:
+        pass
+    over = set(item.entry.id for item in ended)
+    listed = [entry for entry in listed if entry.id not in over]
+    outdated = []  # type: List[Tuple[Entry, List[stale.Finding]]]
+    gone = []  # type: List[Tuple[str, stale.Finding]]
+    try:
+        outdated, gone = stale.look(listed, root, env)
+    except Exception:
+        pass
+    out.write(render(listed, unreadable, withheld, ended=ended, outdated=outdated, gone=gone) + "\n")
     _pass_on_root(env, root)
     _start_again(given, env)
     return 0

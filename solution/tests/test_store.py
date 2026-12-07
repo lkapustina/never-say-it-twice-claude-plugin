@@ -108,7 +108,7 @@ class ValidateTest(unittest.TestCase):
 
     def test_id_and_status(self):
         self.assertTrue(validate(entry(id="Has Spaces")))
-        self.assertEqual(validate(entry(status="paused")), ["status must be one of: active, superseded, retired"])
+        self.assertEqual(validate(entry(status="paused")), ["status must be one of: active, superseded, retired, expired"])
 
     def test_applies_must_match_the_scope(self):
         self.assertTrue(validate(entry(applies="everywhere", paths=["src/**"])))
@@ -222,6 +222,45 @@ class WordsTest(unittest.TestCase):
 class StoreIsPlainTest(unittest.TestCase):
     def test_store_takes_any_folder(self):
         self.assertTrue(Store("/tmp/x").path("a").endswith(os.path.join(".never-say-it-twice", "entries", "a.md")))
+
+
+class EndFieldsTest(unittest.TestCase):
+    def test_a_check_and_paths_to_come_survive_a_round_trip(self):
+        from nsit.store import Entry, format_entry, parse_entry
+
+        one = Entry(
+            id="keep-v1", rule="Keep the v1 routes.", why="W.", who="Ada", when="2026-12-01", source="chat",
+            paths=["src/routes/**", "src/v1/**"], paths_to_come=["src/v1/**"], until="the redesign is in", until_check="branch redesign @0123456789ab",
+        )
+        text = format_entry(one)
+        self.assertIn('paths: ["src/routes/**", "src/v1/**"]\npaths_to_come: ["src/v1/**"]\nuntil: "the redesign is in"\nuntil_check: "branch redesign @0123456789ab"\n', text)
+        back, problems = parse_entry(text)
+        self.assertEqual(problems, [])
+        self.assertEqual((back.paths_to_come, back.until, back.until_check), (["src/v1/**"], "the redesign is in", "branch redesign @0123456789ab"))
+        self.assertEqual(back.scope_text(), "paths: src/routes/**, src/v1/**")
+        self.assertEqual(validate(back), [])
+
+    def test_an_entry_without_them_has_no_such_lines(self):
+        from nsit.store import Entry, format_entry
+
+        text = format_entry(Entry(id="x", rule="R.", why="W.", who="A", when="2026-12-01", source="chat"))
+        self.assertNotIn("until_check", text)
+        self.assertNotIn("paths_to_come", text)
+
+    def test_checks(self):
+        from nsit.store import parse_check
+
+        self.assertEqual(parse_check("branch redesign"), ("branch", "redesign", ""))
+        self.assertEqual(parse_check("branch feature/new-pricing @0123456789ab"), ("branch", "feature/new-pricing", "0123456789ab"))
+        self.assertEqual(parse_check("tag v2.*"), ("tag", "v2.*", ""))
+        self.assertEqual(parse_check("path ./docs/api v2.md"), ("path", "docs/api v2.md", ""))
+        self.assertEqual(parse_check("gone src/legacy/"), ("gone", "src/legacy", ""))
+        for text in ("", "merged redesign", "branch", "branch a b", "branch x @zzz", "branch x.lock", "tag a b", "path /abs", "gone ../x", "path C:/x"):
+            self.assertIsNone(parse_check(text), text)
+
+    def test_a_check_that_cannot_be_read_is_a_problem_of_the_entry(self):
+        self.assertEqual(validate(entry(until_check="merged redesign")), ["'until_check' must be 'branch NAME', 'tag NAME', 'path PATH' or 'gone PATH'"])
+        self.assertEqual(validate(entry(until_check="tag v2.0", status="expired", ended="2026-12-07", ended_why="Ended by the plugin: the tag v2.0 exists.")), [])
 
 
 if __name__ == "__main__":

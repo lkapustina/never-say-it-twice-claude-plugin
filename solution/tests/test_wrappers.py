@@ -134,6 +134,19 @@ class WithPythonTest(WrapperCase):
         )
         self.assertIn("additionalContext", self.hook("pre-tool-use", hook_event_name="PreToolUse", tool_name="Read", tool_input={"file_path": file}))
 
+    def test_the_hooks_end_an_entry_whose_day_has_passed(self):
+        entry = '---\nid: %s\nstatus: active\nrule: "%s"\nwhy: "The audit is running."\nwho: "Marta"\nwhen: 2026-11-01\napplies: everywhere\nuntil: "2026-11-05"\nsource: "chat"\n---\n'
+        self.write("project/.never-say-it-twice/entries/no-deploys.md", entry % ("no-deploys", "No deploys."))
+        code, out, err = self.sh(RUN, "session-start")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn('- "No deploys." Ended because its end date, 2026-11-05, has passed. (Marta, 2026-11-01; id: no-deploys)', out)
+        self.assertIn("status: expired\n", self.read("no-deploys"))
+        self.assertIn('ended_why: "Ended by the plugin: its end date, 2026-11-05, has passed."\n', self.read("no-deploys"))
+        self.write("project/.never-say-it-twice/entries/no-merges.md", entry % ("no-merges", "No merges."))
+        said = self.hook("user-prompt-submit", hook_event_name="UserPromptSubmit", prompt="Fix the header.")
+        self.assertIn('- "No merges." Ended because its end date, 2026-11-05, has passed. (id: no-merges)', said["additionalContext"])
+        self.assertIn("status: expired\n", self.read("no-merges"))
+
     def test_the_hook_adds_a_line_to_a_message_that_reads_like_a_decision(self):
         said = self.hook("user-prompt-submit", hook_event_name="UserPromptSubmit", prompt="From now on, use pnpm.")
         self.assertEqual(said["hookEventName"], "UserPromptSubmit")

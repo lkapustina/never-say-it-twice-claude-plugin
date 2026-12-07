@@ -16,8 +16,8 @@ import subprocess
 import sys
 from typing import List, Optional, Sequence, Tuple
 
-from . import dedupe, secretscan
-from .store import ID_RE, Entry, Store, clean, find_root, is_date, slug, validate
+from . import dedupe, gitlocal, secretscan, stale, until
+from .store import ID_RE, Entry, Store, clean, find_root, is_date, parse_check, slug, validate
 
 OK, FAILED, USAGE, DUPLICATE, SECRET, MISSING = 0, 1, 2, 3, 4, 5
 
@@ -29,7 +29,8 @@ examples:
   nsit add --rule 'Run the tests with pnpm test, never npm test.' \\
            --why 'The lockfile is pnpm'\\''s and npm rewrites it.' --command 'npm test'
   nsit add --rule 'Leave the pricing page alone.' --why 'The redesign will replace it.' \\
-           --path 'src/pages/pricing/**' --until 'the redesign branch is merged'
+           --path 'src/pages/pricing/**' --until-branch redesign
+  nsit add --rule 'No deploys.' --why 'The audit is running.' --command 'npm run deploy' --until 2026-12-11
   nsit supersede run-tests-pnpm-test-never-npm --rule '...' --why '...'
   nsit retire leave-pricing-page-alone --why 'The redesign branch was merged.'
 """
@@ -90,7 +91,11 @@ def _content_options(parser: argparse.ArgumentParser, new: bool) -> None:
     parser.add_argument("--command", action="append", default=[], metavar="TEXT", help="a shell command it applies to, like 'npm test' (can repeat)")
     parser.add_argument("--task", action="append", default=[], metavar="WORD", help="a kind of work it applies to, like 'release' (can repeat)")
     parser.add_argument("--everywhere", action="store_true", help="it applies to all work in the project")
-    parser.add_argument("--until", help="when it ends, like 'the redesign branch is merged' ('' for no end)")
+    parser.add_argument("--until", metavar="DAY-OR-TEXT", help="when it ends: a day like 2026-12-11 (it holds through that day, then ends by itself), or words like 'the client signs off' ('' for no end)")
+    parser.add_argument("--until-branch", metavar="NAME", help="it ends by itself when this git branch is merged into the main branch, or is gone")
+    parser.add_argument("--until-tag", metavar="NAME", help="it ends by itself when this git tag exists")
+    parser.add_argument("--until-path", metavar="PATH", help="it ends by itself when this file or folder exists")
+    parser.add_argument("--until-gone", metavar="PATH", help="it ends by itself when this file or folder is gone")
     parser.add_argument("--source", help="where it came from: chat (default), correction, failure, or a file")
     parser.add_argument("--distinct-from", action="append", default=[], metavar="ID", help="an entry that looks alike but is a different rule (can repeat)")
 
@@ -153,6 +158,56 @@ def _scope(args: argparse.Namespace) -> Optional[Tuple[List[str], List[str], Lis
     return None
 
 
+def _end(args: argparse.Namespace, run: Run) -> Optional[Tuple[str, str]]:
+    """The end the command line asks for, as (until, until_check). None when it says nothing about the end."""
+    checks = [(kind, getattr(args, "until_" + kind)) for kind in ("branch", "tag", "path", "gone") if getattr(args, "until_" + kind) is not None]
+    if args.until is None and not checks:
+        return None
+    if len(checks) > 1:
+        raise Stop(USAGE, "give one of --until-branch, --until-tag, --until-path and --until-gone, not several")
+    text = clean(args.until or "")
+    day = until.day_of(text)
+    if day:
+        text = day
+        if day < run.today:
+            raise Stop(
+                USAGE,
+                "--until %s: that day (a %s) has already passed; today is %s %s. Give the day the entry holds through."
+                % (day, until.weekday(day), until.weekday(run.today), run.today),
+            )
+    if not checks:
+        return text, ""
+    kind, value = checks[0]
+    check = "%s %s" % (kind, clean(value))
+    parsed = parse_check(check)
+    if parsed is None:
+        what = "a branch name" if kind == "branch" else "a tag name" if kind == "tag" else "a path inside the project, counted from its top"
+        raise Stop(USAGE, "--until-%s must be %s" % (kind, what))
+    met, found = until.check_met(parsed, run.store.root, run.env)
+    in_words = " Say the end in words with --until instead, or give the right name."
+    if met is None:
+        raise Stop(USAGE, "--until-%s cannot be checked here: %s.%s" % (kind, found, in_words))
+    if met and kind == "branch" and "gone" in found:
+        raise Stop(USAGE, "--until-branch: there is no branch '%s' in this repository (`git branch -a` lists them).%s" % (parsed[1], in_words))
+    if met:
+        raise Stop(USAGE, "--until-%s: %s already, so the entry would end at once.%s" % (kind, found, in_words))
+    if kind == "branch":
+        commit = gitlocal.commit_of(run.store.root, run.env, parsed[1])
+        check = "branch %s%s" % (parsed[1], " @" + commit if commit else "")
+    else:
+        check = "%s %s" % (kind, parsed[1])
+    return text or until.in_words(kind, parsed[1]), check
+
+
+def _to_come(run: Run, paths: Sequence[str], old_paths: Sequence[str] = (), old_to_come: Sequence[str] = ()) -> List[str]:
+    """Those of `paths` that match no file yet. A path the entry already had, and that had files, is not one: it is stale."""
+    try:
+        dead = stale.unmatched(paths, run.store.root)
+    except Exception:
+        return []
+    return [path for path in dead if path not in old_paths or path in old_to_come]
+
+
 def _when(args: argparse.Namespace, run: Run) -> str:
     if args.when is None:
         return run.today
@@ -209,6 +264,16 @@ def _check_new_rule(entry: Entry, entries: List[Entry], distinct: Sequence[str],
 
 def _describe(run: Run, entry: Entry, entries: List[Entry], skip: Sequence[str] = ()) -> None:
     run.say("  %s, %s; applies: %s%s" % (entry.who, entry.when, entry.scope_text(), "; until: " + entry.until if entry.until else ""))
+    day, check = until.day_of(entry.until), parse_check(entry.until_check)
+    if day:
+        run.say("  it holds through %s %s; the plugin ends it by itself after that day" % (until.weekday(day), day))
+    elif until.day_inside(entry.until):
+        inside = until.day_inside(entry.until)
+        run.say("  note: the day %s stands among other words, so the plugin will not end the entry by itself. For that, pass the day alone: nsit update %s --until %s" % (inside, entry.id, inside))
+    if check:
+        run.say("  the plugin ends it by itself when %s" % until.in_words(check[0], check[1]))
+    for path in entry.paths_to_come:
+        run.say("  note: no file matches '%s' yet; the entry applies once one does. If the path is a slip, give the right one: nsit update %s --path '...'" % (path, entry.id))
     near = [
         item
         for item in entries
@@ -224,6 +289,7 @@ def _add(args: argparse.Namespace, run: Run) -> int:
     scope = _scope(args)
     if scope is None:
         raise Stop(USAGE, "say where it applies: --path, --command or --task (each can repeat), or --everywhere")
+    end = _end(args, run) or ("", "")
     entry = Entry(
         rule=clean(args.rule),
         why=clean(args.why),
@@ -232,7 +298,9 @@ def _add(args: argparse.Namespace, run: Run) -> int:
         paths=scope[0],
         commands=scope[1],
         tasks=scope[2],
-        until=clean(args.until or ""),
+        paths_to_come=_to_come(run, scope[0]),
+        until=end[0],
+        until_check=end[1],
         source=clean(args.source or "chat"),
     )
     entries = run.store.load()[0]
@@ -256,16 +324,21 @@ def _update(args: argparse.Namespace, run: Run) -> int:
     entry, entries = _active(run, args.id)
     old_rule = entry.rule
     changed = False
-    for name in ("rule", "why", "who", "until", "source"):
+    for name in ("rule", "why", "who", "source"):
         value = getattr(args, name)
         if value is not None:
             setattr(entry, name, clean(value))
             changed = True
+    end = _end(args, run)
+    if end is not None:  # a new end replaces the old one, words and check together
+        entry.until, entry.until_check = end
+        changed = True
     if args.when is not None:
         entry.when = _when(args, run)
         changed = True
     scope = _scope(args)
     if scope is not None:
+        entry.paths_to_come = _to_come(run, scope[0], entry.paths, entry.paths_to_come)
         entry.paths, entry.commands, entry.tasks = scope
         changed = True
     if not changed:
@@ -283,6 +356,7 @@ def _update(args: argparse.Namespace, run: Run) -> int:
 def _supersede(args: argparse.Namespace, run: Run) -> int:
     old, entries = _active(run, args.id)
     scope = _scope(args) or (list(old.paths), list(old.commands), list(old.tasks))
+    end = _end(args, run) or (old.until, old.until_check)
     new = Entry(
         rule=clean(args.rule),
         why=clean(args.why),
@@ -291,7 +365,9 @@ def _supersede(args: argparse.Namespace, run: Run) -> int:
         paths=scope[0],
         commands=scope[1],
         tasks=scope[2],
-        until=clean(old.until if args.until is None else args.until),
+        paths_to_come=_to_come(run, scope[0], old.paths, old.paths_to_come),
+        until=end[0],
+        until_check=end[1],
         source=clean(args.source or "chat"),
         supersedes=old.id,
     )
@@ -336,7 +412,7 @@ def _list(args: argparse.Namespace, run: Run) -> int:
         if entry.until:
             line += "  (until: %s)" % entry.until
         if entry.status != "active":
-            line += "  (%s%s)" % (entry.status, " by " + entry.superseded_by if entry.superseded_by else "")
+            line += "  (%s%s%s)" % (entry.status, " by " + entry.superseded_by if entry.superseded_by else "", " " + entry.ended if entry.ended else "")
         if entry.problems:
             line += "  (to fix: %s)" % "; ".join(entry.problems)
         run.say(line)

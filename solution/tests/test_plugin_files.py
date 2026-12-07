@@ -102,6 +102,21 @@ class WiringTest(unittest.TestCase):
             for name in ("urllib", "http.client", "socket", "requests", "anthropic"):
                 self.assertNotIn("import " + name, source, path)
 
+    def test_git_is_only_asked_about_the_repository_on_this_machine(self):
+        from nsit import gitlocal
+
+        self.assertFalse(gitlocal.LOCAL & {"fetch", "pull", "push", "clone", "ls-remote", "remote", "submodule", "archive", "bundle"})
+        for path in python_files():
+            if path.endswith("gitlocal.py"):
+                continue
+            with open(path, encoding="utf-8") as handle:
+                source = handle.read()
+            if os.path.basename(path) == "cli.py":  # asks for the git user name, nothing else
+                self.assertEqual(source.count('"git"'), 1, path)
+                self.assertIn('["git", "config", "user.name"]', source)
+            else:
+                self.assertNotIn('"git"', source, path)
+
     def test_the_hook_finds_the_command_it_approves(self):
         from nsit import approve
 

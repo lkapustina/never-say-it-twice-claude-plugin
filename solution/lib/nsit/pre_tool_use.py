@@ -4,7 +4,6 @@ Two jobs, each on its own, so that a fault in one never stops the other or the s
   - the plugin's own `nsit` command is let through without a permission prompt (approve.py);
   - an entry that applies to this file or this command is brought up now (recall.py).
 """
-import os
 from typing import Dict, Optional
 
 from . import approve, hookio, recall

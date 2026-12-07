@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import unittest
 
-from helpers import TODAY, WHY, ProjectCase, fake
+from helpers import TODAY, WHY, GitCase, ProjectCase, fake
 
 from nsit.store import parse_entry
 
@@ -12,6 +12,7 @@ TOKEN = fake("gh", "p_", "a1B2c3D4e5F6g7H8i9J0", "k1L2m3N4o5P6q7R8")
 
 class AddTest(ProjectCase):
     def test_an_entry_says_rule_why_who_when_where_until_source_and_status(self):
+        self.write("src/pages/pricing/index.html", "<h1>Pricing</h1>\n")
         code, out, err = self.nsit(
             "add",
             "--rule", "Leave the pricing page alone.",
@@ -223,6 +224,13 @@ class SecretTest(ProjectCase):
             self.assertIn("reads as the password itself", err, rule)
         self.assertEqual(self.files(), [])
 
+    def test_a_token_value_said_in_a_sentence_is_refused(self):
+        code, _out, err = self.nsit("add", "--rule", "Use token abc123def456 for the mailer sandbox.", "--why", WHY, "--everywhere")
+        self.assertEqual(code, 4)
+        self.assertIn('the word right after "token", which reads as the secret itself', err)
+        self.assertNotIn("abc123def456", err)
+        self.assertEqual(self.files(), [])
+
     def test_saying_where_a_secret_lives_is_kept(self):
         self.assertEqual(self.add("The admin token is ADMIN_TOKEN in .env."), "admin-token-admin-token-env")
 
@@ -355,7 +363,7 @@ class ListAndShowTest(ProjectCase):
         code, out, _err = self.nsit("list")
         self.assertEqual(out, "%s  [paths: src/pricing/**]  Leave the pricing page alone.  (until: the redesign is merged)\n" % second)
         code, out, _err = self.nsit("list", "--all")
-        self.assertIn("use-pnpm  [commands: npm install]  Use pnpm.  (retired)", out)
+        self.assertIn("use-pnpm  [commands: npm install]  Use pnpm.  (retired %s)" % TODAY, out)
 
     def test_list_when_everything_has_ended(self):
         first = self.add("Use pnpm.")
@@ -413,6 +421,165 @@ class WrittenFileTest(ProjectCase):
         entries, unreadable = self.store.load()
         self.assertEqual([item.problems for item in entries], [[], []])
         self.assertEqual(unreadable, [])
+
+
+class UntilTest(ProjectCase):
+    def test_a_day_is_kept_as_a_day_and_its_weekday_is_said(self):
+        code, out, err = self.nsit("add", "--rule", "No deploys.", "--why", "The audit is running.", "--command", "npm run deploy", "--until", " 2026-12-11. ")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("  it holds through Friday 2026-12-11; the plugin ends it by itself after that day\n", out)
+        self.assertIn('until: "2026-12-11"\n', self.read("no-deploys"))
+        self.assertNotIn("until_check", self.read("no-deploys"))
+
+    def test_a_day_that_has_passed_is_refused(self):
+        code, _out, err = self.nsit("add", "--rule", "No deploys.", "--why", WHY, "--everywhere", "--until", "2026-12-05")
+        self.assertEqual(code, 2)
+        self.assertIn("--until 2026-12-05: that day (a Saturday) has already passed; today is Sunday 2026-12-06.", err)
+        self.assertEqual(self.files(), [])
+        self.assertEqual(self.nsit("add", "--rule", "No deploys.", "--why", WHY, "--everywhere", "--until", TODAY)[0], 0)  # today still holds
+
+    def test_a_day_among_other_words_is_pointed_out(self):
+        code, out, _err = self.nsit("add", "--rule", "No deploys.", "--why", WHY, "--everywhere", "--until", "the release on 2026-12-20")
+        self.assertEqual(code, 0)
+        self.assertIn("note: the day 2026-12-20 stands among other words, so the plugin will not end the entry by itself.", out)
+        self.assertIn("nsit update no-deploys --until 2026-12-20", out)
+
+    def test_words_stay_words(self):
+        code, out, _err = self.nsit("add", "--rule", "No deploys.", "--why", WHY, "--everywhere", "--until", "the client signs off")
+        self.assertEqual(code, 0)
+        self.assertNotIn("by itself", out)
+
+    def test_a_path_condition(self):
+        code, out, err = self.nsit("add", "--rule", "Keep the v1 routes.", "--why", WHY, "--everywhere", "--until-path", "./docs/v2-migration.md")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("  the plugin ends it by itself when docs/v2-migration.md exists\n", out)
+        text = self.read("keep-v1-routes")
+        self.assertIn('until: "docs/v2-migration.md exists"\n', text)
+        self.assertIn('until_check: "path docs/v2-migration.md"\n', text)
+
+    def test_the_persons_words_are_kept_next_to_the_check(self):
+        self.write("src/legacy/old.js", "x\n")
+        self.assertEqual(self.nsit("add", "--rule", "Keep the v1 routes.", "--why", WHY, "--everywhere", "--until", "the legacy code is deleted", "--until-gone", "src/legacy")[0], 0)
+        entry = self.store.get("keep-v1-routes")
+        self.assertEqual((entry.until, entry.until_check), ("the legacy code is deleted", "gone src/legacy"))
+
+    def test_a_condition_that_is_already_met_is_refused(self):
+        self.write("docs/v2-migration.md", "x\n")
+        code, _out, err = self.nsit("add", "--rule", "Keep the v1 routes.", "--why", WHY, "--everywhere", "--until-path", "docs/v2-migration.md")
+        self.assertEqual(code, 2)
+        self.assertIn("--until-path: docs/v2-migration.md exists already, so the entry would end at once.", err)
+        code, _out, err = self.nsit("add", "--rule", "Keep the v1 routes.", "--why", WHY, "--everywhere", "--until-gone", "src/legacy")
+        self.assertEqual(code, 2)
+        self.assertIn("--until-gone: src/legacy is gone already", err)
+        self.assertEqual(self.files(), [])
+
+    def test_a_condition_must_stay_inside_the_project(self):
+        for flag, value in (("--until-path", "/etc/passwd"), ("--until-gone", "../other"), ("--until-path", "~/notes"), ("--until-branch", "a..b"), ("--until-tag", "a b")):
+            code, _out, err = self.nsit("add", "--rule", "Keep the v1 routes.", "--why", WHY, "--everywhere", flag, value)
+            self.assertEqual(code, 2, value)
+            self.assertIn(flag + " must be ", err)
+        self.assertEqual(self.files(), [])
+
+    def test_one_condition_at_a_time(self):
+        code, _out, err = self.nsit("add", "--rule", "Keep the v1 routes.", "--why", WHY, "--everywhere", "--until-path", "a/b", "--until-gone", "c/d")
+        self.assertEqual(code, 2)
+        self.assertIn("give one of --until-branch, --until-tag, --until-path and --until-gone", err)
+
+    def test_git_conditions_need_a_repository(self):
+        for flag in ("--until-branch", "--until-tag"):
+            code, _out, err = self.nsit("add", "--rule", "Keep the v1 routes.", "--why", WHY, "--everywhere", flag, "redesign")
+            self.assertEqual(code, 2)
+            self.assertIn(flag + " cannot be checked here", err)
+            self.assertIn("Say the end in words with --until instead", err)
+
+    def test_update_replaces_the_whole_end(self):
+        first = self.add("Keep the v1 routes.", "--until", "the client signs off", "--until-path", "docs/v2-migration.md")
+        self.assertEqual(self.nsit("update", first, "--until", "2026-12-20")[0], 0)
+        entry = self.store.get(first)
+        self.assertEqual((entry.until, entry.until_check), ("2026-12-20", ""))
+        self.assertEqual(self.nsit("update", first, "--until-path", "docs/done.md")[0], 0)
+        entry = self.store.get(first)
+        self.assertEqual((entry.until, entry.until_check), ("docs/done.md exists", "path docs/done.md"))
+        self.assertEqual(self.nsit("update", first, "--until", "")[0], 0)
+        entry = self.store.get(first)
+        self.assertEqual((entry.until, entry.until_check), ("", ""))
+        self.assertEqual(self.nsit("update", first, "--why", "Because.")[0], 0)  # and stays as it is when nothing is said about it
+        self.assertEqual(self.store.get(first).until, "")
+
+    def test_supersede_carries_the_end_over(self):
+        first = self.add("Deploys go out on Tuesdays.", "--task", "deploy", "--until-path", "docs/release-train.md")
+        self.assertEqual(self.nsit("supersede", first, "--rule", "Deploys go out on Thursdays.", "--why", WHY)[0], 0)
+        entry = self.store.get("deploys-go-out-thursdays")
+        self.assertEqual((entry.until, entry.until_check), ("docs/release-train.md exists", "path docs/release-train.md"))
+
+    def test_an_entry_the_plugin_ended_cannot_be_changed_and_shows_in_the_full_list(self):
+        from nsit import until
+
+        first = self.add("No deploys.", "--command", "npm run deploy", "--until", TODAY)
+        until.end_reached(self.store, self.store.load()[0], self.env, "2026-12-07")
+        code, _out, err = self.nsit("update", first, "--until", "2026-12-20", today="2026-12-07")
+        self.assertEqual(code, 5)
+        self.assertIn("'no-deploys' is expired; it cannot be changed. Add a new entry instead.", err)
+        self.assertIn("no active entries", self.nsit("list")[1])
+        self.assertIn("no-deploys  [commands: npm run deploy]  No deploys.  (until: 2026-12-06)  (expired 2026-12-07)", self.nsit("list", "--all")[1])
+        self.assertEqual(self.nsit("add", "--rule", "No deploys.", "--why", WHY, "--command", "npm run deploy", "--until", "2026-12-20", today="2026-12-07")[0], 0)  # and can be added again
+
+
+class PathsToComeTest(ProjectCase):
+    def test_a_path_without_files_is_noted_as_yet_to_come(self):
+        self.write("src/api/users.js", "x\n")
+        code, out, _err = self.nsit("add", "--rule", "Plugins register themselves.", "--why", WHY, "--path", "src/plugins/**", "--path", "src/api/**")
+        self.assertEqual(code, 0)
+        self.assertIn("note: no file matches 'src/plugins/**' yet; the entry applies once one does.", out)
+        self.assertNotIn("'src/api/**'", out)
+        self.assertIn('paths: ["src/plugins/**", "src/api/**"]\npaths_to_come: ["src/plugins/**"]\n', self.read("plugins-register-themselves"))
+
+    def test_a_path_with_files_is_not(self):
+        self.write("src/api/users.js", "x\n")
+        first = self.add("Validate input.", "--path", "src/api/**")
+        self.assertNotIn("paths_to_come", self.read(first))
+
+    def test_update_keeps_the_note_only_for_paths_that_are_new_or_were_noted(self):
+        self.write("src/api/users.js", "x\n")
+        first = self.add("Validate input.", "--path", "src/api/**", "--path", "src/plugins/**")
+        self.assertEqual(self.store.get(first).paths_to_come, ["src/plugins/**"])
+        os.remove(os.path.join(self.root, "src", "api", "users.js"))
+        os.rmdir(os.path.join(self.root, "src", "api"))
+        self.assertEqual(self.nsit("update", first, "--path", "src/api/**", "--path", "src/plugins/**", "--path", "src/hooks/**")[0], 0)
+        self.assertEqual(self.store.get(first).paths_to_come, ["src/plugins/**", "src/hooks/**"])  # src/api had files: it is stale, not to come
+        self.assertEqual(self.nsit("update", first, "--everywhere")[0], 0)
+        self.assertNotIn("paths_to_come", self.read(first))
+
+
+class GitUntilTest(GitCase):
+    def test_a_branch_condition_notes_where_the_branch_stands(self):
+        self.branch_with_work("redesign")
+        code, out, err = self.nsit("add", "--rule", "Leave the pricing page alone.", "--why", "The redesign will replace it.", "--path", "src/web/**", "--until-branch", "redesign")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("  the plugin ends it by itself when the branch redesign is merged or gone\n", out)
+        text = self.read("leave-pricing-page-alone")
+        self.assertIn('until: "the branch redesign is merged or gone"\n', text)
+        self.assertRegex(text, r'until_check: "branch redesign @[0-9a-f]{12}"\n')
+        self.assertEqual(self.nsit("add", "--rule", "Use pnpm.", "--why", WHY, "--everywhere")[0], 0)  # the short commit id is no secret
+
+    def test_a_branch_that_is_not_there_or_has_nothing_of_its_own_is_refused(self):
+        code, _out, err = self.nsit("add", "--rule", "Leave the pricing page alone.", "--why", WHY, "--everywhere", "--until-branch", "redesing")
+        self.assertEqual(code, 2)
+        self.assertIn("--until-branch: there is no branch 'redesing' in this repository (`git branch -a` lists them).", err)
+        self.git("branch", "empty")
+        code, _out, err = self.nsit("add", "--rule", "Leave the pricing page alone.", "--why", WHY, "--everywhere", "--until-branch", "empty")
+        self.assertEqual(code, 2)
+        self.assertIn("--until-branch: the branch empty is merged into main already, so the entry would end at once.", err)
+        self.assertEqual(self.files(), [])
+
+    def test_a_tag_condition(self):
+        code, out, _err = self.nsit("add", "--rule", "Keep the v1 routes.", "--why", WHY, "--everywhere", "--until-tag", "v2.*")
+        self.assertEqual(code, 0)
+        self.assertIn("the plugin ends it by itself when the tag v2.* exists", out)
+        self.git("tag", "v2.0")
+        code, _out, err = self.nsit("add", "--rule", "Keep the v1 handlers.", "--why", WHY, "--everywhere", "--until-tag", "v2.0", "--distinct-from", "keep-v1-routes")
+        self.assertEqual(code, 2)
+        self.assertIn("--until-tag: the tag v2.0 exists already", err)
 
 
 if __name__ == "__main__":

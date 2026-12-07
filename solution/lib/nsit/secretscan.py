@@ -68,6 +68,17 @@ _SET_TO = re.compile(
 )
 # `use the password swordfish`, `log in with password swordfish`: the value right after the word
 _BARE = re.compile(r"(?i)(?<![\w-])(?P<name>passw(?:or)?d|passwd|pwd|pw|passphrase|passcode)\s+(?P<value>[^\s\"'`,;:()\[\]{}<>=]+)")
+# `use token abc123def456 for the sandbox`: a value with a digit in it right after token, key or secret
+_BARE_SECRET = re.compile(
+    r"(?i)(?<![\w-])(?:(?P<before>[A-Za-z]+)[ \t]+)?(?P<name>token|key|secret)\s+(?P<value>[^\s\"'`,;:()\[\]{}<>=]+)"
+)
+# What stands after "key" or "token" with a digit in it and is no secret: a number, a day, a version, the name of a method.
+_A_NUMBER = re.compile(r"^(?:\d{1,5}(?:\.\d+)?(?:ms|s|sec|min|m|h|d|kb|mb|gb|k|x|px|%|bits?|bytes?|st|nd|rd|th)?|\d{4}-\d{2}-\d{2}|v?\d+(?:\.\d+)+\w*|#\d+)$", re.I)
+_A_METHOD = re.compile(
+    r"^(?:sha-?\d+|md5|rsa-?\d*|ed25519|x25519|curve25519|aes-?\d*(?:-\w+)?|[hrep]s\d{3}|p-?\d{3}|secp\d+[kr]\d|oauth2?|base64|utf-?8|x509"
+    r"|pkcs\d+|argon2\w*|pbkdf2|fido2|u2f|s3|ec2|[a-z]\d{1,2}|v\d+|\d+[a-z]{1,2})$",
+    re.I,
+)
 # `the staging login is admin:Tr0ub4dor`: a name and a password in one word
 _LOGIN_PAIR = re.compile(
     r"(?i)\b(?P<name>log[ -]?ins?|logons?|sign[ -]?ins?|credentials?|creds|accounts?|basic[ -]auth|user(?:name)?\s*(?:and|/|&)\s*pass(?:word)?)\b"
@@ -271,6 +282,18 @@ def _assigned(text: str) -> List[str]:
         value = match.group("value").rstrip(".!?")
         if value.lower() not in _AFTER_PASSWORD and _reads_as_value(value):
             return [_pointed_out("password", 'right after "%s"' % match.group("name"))]
+    for match in _BARE_SECRET.finditer(text):
+        value = match.group("value").rstrip(".!?")
+        if (match.group("before") or "").lower() in _PLAIN_KEYS and match.group("name").lower() == "key":
+            continue  # "the cache key user42": a key of data
+        mixed = any(char.isalpha() for char in value)
+        if not any(char.isdigit() for char in value) or len(value) < (4 if mixed else 6):
+            continue
+        if _placeholder(value) or _a_file(value) or "/" in value or _A_NUMBER.match(value) or _A_METHOD.match(value):
+            continue
+        if re.match(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$", value):
+            continue  # STRIPE_TOKEN_2: the name of a variable, not its value
+        return [_pointed_out("secret", 'right after "%s"' % match.group("name"))]
     for match in _LOGIN_PAIR.finditer(text):
         value = match.group("value").rstrip(".!?")
         if not value.isdigit() and _reads_as_value(value):

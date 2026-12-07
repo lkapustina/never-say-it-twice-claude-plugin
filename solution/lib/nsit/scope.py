@@ -13,7 +13,7 @@ Plain matching, no guessing:
 import fnmatch
 import os
 import re
-from typing import Dict, List, Optional, Pattern, Sequence
+from typing import Dict, List, Optional, Pattern, Sequence, Tuple
 
 _CACHE = {}  # type: Dict[str, Optional[Pattern]]
 
@@ -44,17 +44,27 @@ def _segment(pattern: str) -> str:
     return out
 
 
+def path_parts(pattern: str) -> Tuple[str, bool, List[str]]:
+    """A path glob as (its text, whether it is counted from the project's top, its segments)."""
+    text = pattern.strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    anchored = "/" in text.rstrip("/")  # as in .gitignore: a slash anywhere but the end ties it to the top
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    while parts and parts[-1] == "**":
+        parts.pop()  # `a/**` is `a` and all below it, which every pattern means anyway
+    return text, anchored, parts
+
+
+def has_wildcard(text: str) -> bool:
+    return re.search(r"[*?\[]", text) is not None
+
+
 def path_regex(pattern: str) -> Optional[Pattern]:
     """A path glob as a regular expression over a path relative to the project's top, or None."""
     key = "path:" + pattern
     if key not in _CACHE:
-        text = pattern.strip().replace("\\", "/")
-        while text.startswith("./"):
-            text = text[2:]
-        anchored = "/" in text.rstrip("/")  # as in .gitignore: a slash anywhere but the end ties it to the top
-        parts = [part for part in text.split("/") if part not in ("", ".")]
-        while parts and parts[-1] == "**":
-            parts.pop()  # `a/**` is `a` and all below it, which every pattern means anyway
+        text, anchored, parts = path_parts(pattern)
         compiled = None  # type: Optional[Pattern]
         if parts:
             body = ""

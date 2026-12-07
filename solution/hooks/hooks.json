@@ -1,5 +1,5 @@
 {
-  "description": "never-say-it-twice: shows the project's memory to Claude when a session starts, brings an entry up when Claude touches what it is about, reminds Claude to record a decision, and lets the plugin's own nsit command run without a permission prompt",
+  "description": "never-say-it-twice: shows the project's memory to Claude when a session starts, ends an entry whose end has come, marks entries whose paths are gone, brings an entry up when Claude touches what it is about, reminds Claude to record a decision, and lets the plugin's own nsit command run without a permission prompt",
   "hooks": {
     "SessionStart": [
       {

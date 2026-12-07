@@ -6,7 +6,7 @@ import os
 import time
 import unittest
 
-from helpers import HookCase, fake
+from helpers import GitCase, HookCase, fake
 
 from nsit import approve, nudge, pre_tool_use, recall, scope, shown, user_prompt
 
@@ -286,7 +286,7 @@ class PromptTest(RecallCase):
     def test_a_message_that_reads_like_a_decision_gets_one_line(self):
         for message in (
             "From now on, run the linter before every commit.",
-            "always use tabs in Makefiles",
+            "Remember that Makefiles need tabs.",
             "We never commit straight to main.",
             "We agreed with the client to ship on Thursdays.",
         ):
@@ -295,6 +295,16 @@ class PromptTest(RecallCase):
             self.assertNotIn("\n", text)
             self.assertIn("`never-say-it-twice:remember` skill", text)
             self.assertIn("nsit add", text)
+            self.assertIn("A request about the task at hand only is not an entry", text)
+
+    def test_a_plain_request_for_the_task_at_hand_gets_no_line(self):
+        for message in (
+            "Why does this always fail on CI?",
+            "The function should never return None; raise ValueError.",
+            "Use a dict rather than a list for the lookup in this function.",
+            "By default the limit should be 50 in this endpoint.",
+        ):
+            self.assertEqual(self.says(message), "", message)
 
     def test_with_a_secret_in_the_message_the_line_says_not_to_store_it(self):
         self.write(".env", "DB_PASSWORD=hunter\n")
@@ -316,10 +326,23 @@ class PromptTest(RecallCase):
             "On Monday we agreed to move the deploy to Thursdays.",
         ):
             text = user_prompt.answer({"prompt": message, "cwd": self.root, "session_id": "s"}, self.hook_env, today)
-            self.assertEqual(text, nudge.RECORD + nudge.WHICH_DAY % ("Sunday", "2026-12-06"), message)
+            self.assertEqual(text, nudge.RECORD + nudge.WHICH_DAY + nudge.TODAY % ("Sunday", "2026-12-06"), message)
             self.assertIn("`--when YYYY-MM-DD`", text)
         text = user_prompt.answer({"prompt": "From now on, use pnpm.", "cwd": self.root, "session_id": "s"}, self.hook_env, today)
         self.assertEqual(text, nudge.RECORD)
+
+    def test_with_a_day_it_holds_until_the_line_asks_for_that_day(self):
+        today = datetime.date(2026, 12, 7)
+        for message in (
+            "Don't touch the billing module until Friday.",
+            "Leave the pricing page alone till the end of the month.",
+            "From now on and for the next two weeks, no deploys.",
+            "We agreed to freeze the API until 2026-12-20.",
+        ):
+            text = user_prompt.answer({"prompt": message, "cwd": self.root, "session_id": "s"}, self.hook_env, today)
+            self.assertIn(nudge.UNTIL_DAY, text, message)
+            self.assertTrue(text.endswith(" Today is Monday 2026-12-07."), message)
+            self.assertNotIn("\n", text)
 
     def test_a_task_entry_and_the_line_come_together(self):
         text = self.says("From now on every release also gets a changelog entry.")
@@ -334,7 +357,7 @@ class PromptTest(RecallCase):
 
     def test_a_very_long_message_is_no_problem(self):
         self.assertEqual(self.says("From now on, " + "x " * 200000), nudge.RECORD)
-        self.assertEqual(self.says("log line\n" * 50000 + "always"), "")  # only the start of a very long message is looked at
+        self.assertEqual(self.says("log line\n" * 50000 + "from now on"), "")  # only the start of a very long message is looked at
 
     def test_a_fault_in_one_job_leaves_the_other(self):
         real = nudge.line
@@ -348,28 +371,69 @@ class PromptTest(RecallCase):
 
 
 class DecisionWordsTest(unittest.TestCase):
-    def test_messages_that_read_like_something_to_keep(self):
+    def test_messages_that_speak_about_the_project_or_about_later(self):
         for message in (
             "From now on, run the tests with pnpm.",
-            "always use tabs here",
-            "We never commit to main directly",
             "We agreed to ship on Thursdays.",
             "Marta decided to drop Redis.",
-            "Rule: no default exports",
+            "Yesterday Marta, our tech lead, decided that every file in src/api starts with an owner line.",
             "Remember that the staging db is read-only",
-            "Don't touch the pricing page until the redesign ships",
-            "Don’t use moment.js in new code",
-            "Leave the pricing page alone for now",
-            "Use pnpm instead of npm",
             "I told you to use the logger",
-            "That's wrong, the port is 8080",
-            "Going forward we deploy on Thursdays",
-            "Next time, ask before you add a dependency",
-            "Tests must pass before you say you are done",
+            "We no longer use moment.js.",
+            "The old endpoint is no longer supported.",
+            "We switched to pnpm last week.",
+            "That's our convention: one component per file.",
+            "Let's keep the old endpoint names.",
+            "The team wants every PR to have a changelog line.",
+            "We never commit to main directly",
+            "We always squash before merging.",
             "We use Vitest, not Jest",
-            "By default, new endpoints need auth",
+            "Rule: no default exports",
+            "Going forward we deploy on Thursdays",
+            "In future, ask before you add a dependency.",
+            "Don't touch the pricing page until the redesign ships",
+            "Leave the pricing page alone for now",
+            "The payments folder is off-limits.",
+            "You shouldn't have pushed without asking.",
+            "Stop adding comments to every line.",
+            "Don’t ever force-push to main.",
+            "The client wants the report as a PDF.",
+            "For the record, deploys happen on Tuesdays.",
         ):
             self.assertTrue(nudge.reads_like_a_decision(message), message)
+
+    def test_words_that_are_common_in_a_plain_request_do_not_count_alone(self):
+        for message in (
+            "Why does this always fail on CI?",
+            "The function should never return None; raise ValueError.",
+            "Use a dict rather than a list for the lookup in this function.",
+            "By default the limit should be 50 in this endpoint.",
+            "The parser must reject empty input.",
+            "Use a set instead of a list here.",
+            "I prefer a dict for this lookup.",
+            "Next time the user logs in, show the banner.",
+            "Every time the button is clicked the counter should go up.",
+            "Add a retry: each time the request fails, wait twice as long.",
+            "always use tabs here",
+            "Make sure the list is sorted before you return it.",
+            "Don't change the public API in this fix.",
+            "Refactor the parser but leave the lexer alone.",
+            "Loop until the queue is empty.",
+            "That's wrong, the total should be 42.",
+            "Remember to update the test after you change the function.",
+        ):
+            self.assertFalse(nudge.reads_like_a_decision(message), message)
+
+    def test_a_question_or_a_what_if_about_the_task_is_not_a_habit_of_the_team(self):
+        for message in (
+            "Can we use a generator here?",
+            "Should we always validate the input in this handler?",
+            "Why don't we use a dict here?",
+            "If we switched to tabs, how many files would change?",
+            "When did we decide on the cache size? I can't find it.",
+            "Is the redesign merged?",
+        ):
+            self.assertFalse(nudge.reads_like_a_decision(message), message)
 
     def test_messages_that_do_not(self):
         for message in (
@@ -384,6 +448,107 @@ class DecisionWordsTest(unittest.TestCase):
             "Show me the mustache templates",
         ):
             self.assertFalse(nudge.reads_like_a_decision(message), message)
+
+
+class EndsOnAMessageTest(HookCase):
+    def message(self, prompt, today):
+        return user_prompt.answer({"prompt": prompt, "cwd": self.root, "session_id": self.session}, self.hook_env, today) or ""
+
+    def test_a_day_that_passes_during_a_long_session(self):
+        self.add("No deploys.", "--why", "The audit is running.", "--command", "npm run deploy", "--until", "2026-12-06")
+        self.assertEqual(self.message("Fix the header.", datetime.date(2026, 12, 6)), "")
+        text = self.message("Fix the footer.", datetime.date(2026, 12, 7))
+        self.assertEqual(
+            text,
+            "Project memory (never-say-it-twice): the plugin ended what is listed here just now, because its \"Until\" was reached. "
+            "It no longer applies: do not follow it from here on. Tell the person in one line.\n"
+            '- "No deploys." Ended because its end date, 2026-12-06, has passed. (id: no-deploys)',
+        )
+        self.assertEqual(self.store.get("no-deploys").status, "expired")
+        self.assertEqual(self.message("And the sidebar.", datetime.date(2026, 12, 7)), "")  # said once
+        self.assertEqual(self.before("Bash", command="npm run deploy"), {})  # and no longer held back
+
+    def test_a_condition_that_is_met_between_two_messages(self):
+        self.add("Keep the v1 routes.", "--path", "src/routes/**", "--until-path", "docs/v2-migration.md")
+        self.assertEqual(self.says("Fix the header."), "")
+        self.write("docs/v2-migration.md", "# done\n")
+        text = self.says("Fix the footer.")
+        self.assertIn('- "Keep the v1 routes." Ended because docs/v2-migration.md exists. (id: keep-v1-routes)', text)
+        self.assertEqual(self.store.get("keep-v1-routes").ended_why, "Ended by the plugin: docs/v2-migration.md exists.")
+
+    def test_an_ended_entry_is_not_brought_up_by_its_task_word_in_the_same_message(self):
+        self.add("Tag a release only from main.", "--task", "release", "--until", "2026-12-06")
+        text = self.message("Prepare the release.", datetime.date(2026, 12, 7))
+        self.assertIn("the plugin ended what is listed here just now", text)
+        self.assertNotIn("applies to the kind of work this message is about", text)
+
+    def test_a_fault_while_ending_leaves_the_other_jobs(self):
+        from nsit import until
+
+        self.add("Tag a release only from main.", "--task", "release")
+        real = until.end_reached
+
+        def broken(*_arguments):
+            raise RuntimeError("boom")
+
+        until.end_reached = broken
+        self.addCleanup(setattr, until, "end_reached", real)
+        self.assertIn("Tag a release only from main.", self.says("From now on every release gets a changelog entry."))
+
+
+class SaidToHaveHappenedTest(HookCase):
+    def setUp(self):
+        HookCase.setUp(self)
+        self.pricing = self.add(
+            "Leave the pricing page alone.", "--why", "The redesign will replace it.", "--who", "Anna", "--path", "src/pricing/**", "--until", "the redesign branch is merged"
+        )
+
+    def test_a_message_that_says_so_gets_a_note_that_names_the_entry(self):
+        text = self.says("The redesign is merged, so update the pricing page.")
+        self.assertEqual(
+            text,
+            "Project memory (never-say-it-twice): this message reads as if the end of an entry has come. Check that it has really "
+            "happened, and ask the person if you cannot tell. If it has, end the entry with `nsit retire <id> --why '...'` and tell "
+            "the person in one line. If it has not, leave the entry as it is.\n"
+            "- [paths: src/pricing/**] Leave the pricing page alone. Why: The redesign will replace it. Until: the redesign branch is merged. "
+            "(Anna, 2026-12-06; id: leave-pricing-page-alone)",
+        )
+        self.assertEqual(self.store.get(self.pricing).status, "active")  # the plugin does not end it: only a person can tell
+
+    def test_the_note_comes_once_per_session_and_again_after_a_compaction(self):
+        self.assertIn("leave-pricing-page-alone", self.says("The redesign is merged."))
+        self.assertEqual(self.says("The redesign got merged yesterday, go ahead."), "")
+        self.starts("compact")
+        self.assertIn("leave-pricing-page-alone", self.says("The redesign is merged."))
+
+    def test_a_question_a_plan_or_another_subject_gets_none(self):
+        for message in ("Is the redesign merged?", "Once the redesign is merged, update the pricing page.", "The redesign is not merged yet.", "Merge the redesign.", "The hotfix is merged."):
+            self.assertEqual(self.says(message), "", message)
+        self.assertEqual(self.given_ids(), {})
+
+    def test_without_a_place_to_note_it_nothing_is_added(self):
+        self.hook_env["CLAUDE_PLUGIN_DATA"] = os.path.join(self.root, ".never-say-it-twice", "data")
+        self.hook_env["TMPDIR"] = os.path.join(self.root, "no", "such", "folder", "\0")
+        self.assertEqual(self.says("The redesign is merged."), "")
+
+    def test_an_entry_that_holds_a_secret_is_not_repeated(self):
+        token = fake("gh", "p_", "a1B2c3D4e5F6g7H8i9J0", "k1L2m3N4o5P6q7R8")
+        self.write(
+            ".never-say-it-twice/entries/by-hand.md",
+            '---\nstatus: active\nrule: "Deploy with %s"\nwhy: "w"\nwho: "a"\nwhen: 2026-12-06\nuntil: "the audit is done"\n---\n' % token,
+        )
+        self.assertEqual(self.says("The audit is done."), "")
+
+
+class GitEndsOnAMessageTest(GitCase):
+    def test_a_branch_merged_during_the_session(self):
+        self.branch_with_work("redesign")
+        self.assertEqual(self.nsit("add", "--rule", "Leave the pricing page alone.", "--why", "The redesign will replace it.", "--path", "src/web/**", "--until-branch", "redesign")[0], 0)
+        self.assertEqual(self.says("Fix the header."), "")
+        self.git("merge", "-q", "--no-ff", "redesign", "-m", "merge redesign")
+        text = self.says("Fix the footer.")
+        self.assertIn('- "Leave the pricing page alone." Ended because the branch redesign is merged into main. (id: leave-pricing-page-alone)', text)
+        self.assertEqual(self.before("Edit", file_path=self.path("src/web/format.js")), {})
 
 
 if __name__ == "__main__":

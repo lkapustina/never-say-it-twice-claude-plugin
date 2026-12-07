@@ -3,7 +3,7 @@ import json
 import os
 import unittest
 
-from helpers import ProjectCase, fake
+from helpers import GitCase, HookCase, ProjectCase, fake
 
 from nsit import session_start
 from nsit.store import Entry
@@ -132,6 +132,172 @@ class RunTest(SessionStartCase):
         self.start(env={"CLAUDE_PROJECT_DIR": odd, "CLAUDE_ENV_FILE": env_file})
         with open(env_file) as handle:
             self.assertEqual(handle.read(), "export NSIT_PROJECT_DIR='%s'\n" % odd.replace("'", "'\"'\"'"))
+
+
+class EndingTest(HookCase):
+    def test_an_entry_whose_day_has_passed_is_ended_and_reported_in_that_session(self):
+        gone = self.add("No deploys.", "--why", "The audit is running.", "--who", "Marta", "--command", "npm run deploy", "--until", "2026-12-06")
+        self.add("Use pnpm.")
+        text = self.starts(today="2026-12-06")  # it holds through its day
+        self.assertIn("- [commands: npm run deploy] No deploys. Why: The audit is running. Until: 2026-12-06. The plugin ends it then. (Marta, 2026-12-06; id: no-deploys)", text)
+        self.assertNotIn("## Ended", text)
+        text = self.starts(today="2026-12-07")
+        self.assertIn("1 entry agreed in earlier sessions", text)
+        self.assertNotIn("[commands: npm run deploy]", text)
+        self.assertIn(
+            "## Ended at the start of this session\n"
+            "The plugin ended what is listed here, because its \"Until\" was reached. It no longer applies: do not follow it. "
+            "Tell the person in one line. If it should still hold, add it again with a new end.\n"
+            '- "No deploys." Ended because its end date, 2026-12-06, has passed. (Marta, 2026-12-06; id: no-deploys)\n',
+            text,
+        )
+        self.assertLess(text.index("## Everywhere"), text.index("## Ended at the start"))
+        self.assertLess(text.index("## Ended at the start"), text.index("## Keeping the memory"))
+        entry = self.store.get(gone)
+        self.assertEqual((entry.status, entry.ended, entry.ended_why), ("expired", "2026-12-07", "Ended by the plugin: its end date, 2026-12-06, has passed."))
+        self.assertEqual(self.files(), ["no-deploys.md", "use-pnpm.md"])
+        later = self.starts(today="2026-12-08")  # the next session does not bring it up again
+        self.assertNotIn("No deploys.", later)
+        self.assertNotIn("## Ended", later)
+
+    def test_a_path_condition_is_checked_at_session_start(self):
+        self.write("src/legacy/old.js", "old\n")
+        self.add("Keep the legacy API working.", "--path", "src/api/**", "--until-gone", "src/legacy")
+        self.assertIn("Until: src/legacy is gone. The plugin ends it then.", self.starts())
+        os.remove(self.path("src/legacy/old.js"))
+        os.rmdir(self.path("src/legacy"))
+        text = self.starts()
+        self.assertIn('- "Keep the legacy API working." Ended because src/legacy is gone. (tester, 2026-12-06; id: keep-legacy-api-working)', text)
+        self.assertEqual(self.store.get("keep-legacy-api-working").status, "expired")
+
+    def test_an_ended_entry_no_longer_comes_up_when_its_files_are_touched(self):
+        self.write("src/api/users.js", "x\n")
+        self.add("Freeze the API.", "--path", "src/api/**", "--until", "2026-12-06")
+        self.starts(today="2026-12-07")
+        self.assertEqual(self.before("Read", file_path=self.path("src/api/users.js")), {})
+
+    def test_an_entry_in_words_stays(self):
+        self.add("Leave the pricing page alone.", "--path", "src/pricing/**", "--until", "the redesign branch is merged")
+        text = self.starts(today="2030-01-01")
+        self.assertIn("Until: the redesign branch is merged. (tester", text)
+        self.assertNotIn("The plugin ends it then.", text)
+        self.assertNotIn("## Ended", text)
+
+    def test_a_file_that_cannot_be_ended_is_left_out_and_named(self):
+        self.write(".never-say-it-twice/entries/by-hand.md", '---\nstatus: active\nrule: "Freeze the API."\nwhen: 2026-12-01\nuntil: "2026-12-05"\n---\n')
+        text = self.starts(today="2026-12-07")
+        self.assertIn("Nothing is stored for this project yet.", text)
+        self.assertIn('- `by-hand` has reached its "Until" (its end date, 2026-12-05, has passed) and no longer applies, but its file could not be changed (', text)
+        self.assertIn("status: active", self.read("by-hand"))
+
+    def test_a_fault_while_ending_leaves_the_index_as_it_was(self):
+        from nsit import session_start, until
+
+        self.add("No deploys.", "--command", "npm run deploy", "--until", "2026-12-06")
+
+        def broken(*_arguments):
+            raise RuntimeError("boom")
+
+        for module, name in ((until, "end_reached"), (session_start.stale, "look")):
+            real = getattr(module, name)
+            setattr(module, name, broken)
+            self.addCleanup(setattr, module, name, real)
+        text = self.starts(today="2026-12-07")
+        self.assertIn("[commands: npm run deploy] No deploys.", text)
+        self.assertEqual(self.store.get("no-deploys").status, "active")
+
+
+class GitEndingTest(GitCase):
+    def test_a_merged_branch_ends_the_entry(self):
+        self.branch_with_work("redesign")
+        code, out, err = self.nsit("add", "--rule", "Leave the pricing page alone.", "--why", "The redesign will replace it.", "--path", "src/web/**", "--until-branch", "redesign")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Until: the branch redesign is merged or gone. The plugin ends it then.", self.starts())
+        self.git("merge", "-q", "--no-ff", "redesign", "-m", "merge redesign")
+        text = self.starts()
+        self.assertIn('- "Leave the pricing page alone." Ended because the branch redesign is merged into main. (tester, 2026-12-06; id: leave-pricing-page-alone)', text)
+        self.assertNotIn("[paths: src/web/**]", text)
+
+    def test_without_git_the_entry_stays(self):
+        self.branch_with_work("redesign")
+        self.nsit("add", "--rule", "Leave the pricing page alone.", "--why", "The redesign will replace it.", "--path", "src/web/**", "--until-branch", "redesign")
+        self.git("merge", "-q", "--no-ff", "redesign", "-m", "merge redesign")
+        self.hook_env["PATH"] = ""
+        text = self.starts()
+        self.assertIn("[paths: src/web/**] Leave the pricing page alone.", text)
+        self.assertNotIn("## Ended", text)
+
+
+class StaleTest(GitCase):
+    def setUp(self):
+        GitCase.setUp(self)
+        self.add("Every file in src/api starts with an owner line.", "--why", "Marta wants to see who owns what.", "--path", "src/api/**")
+        self.add("Format dates with the helper.", "--path", "src/web/**")
+        self.write("CLAUDE.md", "# Project\n\nThe API lives in `src/api/`; start with `src/api/users.js`.\n")
+        self.commit("entries and claude.md")
+
+    def test_nothing_is_marked_while_the_files_are_there(self):
+        text = self.starts()
+        self.assertNotIn("Stale", text)
+        self.assertNotIn("## Needs attention", text)
+
+    def test_a_folder_renamed_with_git_mv_is_marked_in_the_next_session(self):
+        self.git("mv", "src/api", "src/http")
+        self.commit("rename api to http")
+        text = self.starts()
+        self.assertIn(
+            "- [paths: src/api/**] Every file in src/api starts with an owner line. Why: Marta wants to see who owns what. "
+            '(tester, 2026-12-06; id: every-file-src-api-starts-owner) Stale: see "Needs attention".\n',
+            text,
+        )
+        self.assertIn(
+            "## Needs attention\n"
+            "- Stale: these entries are about paths that match no file any more. For each, give the entry the paths its files "
+            "have now with `nsit update <id> --path '...'` (the scope you pass replaces the old one, so repeat what should stay), "
+            "or end it with `nsit retire <id> --why '...'` if the rule has no place any more. Tell the person which you did.\n"
+            "  - `every-file-src-api-starts-owner`: `src/api/**` (git shows it moved to `src/http`)\n"
+            "- `CLAUDE.md` names paths that are no longer there: `src/api` (git shows it moved to `src/http`), "
+            "`src/api/users.js` (git shows it moved to `src/http/users.js`). Propose an edit of that file to the person, and make it only "
+            "when they agree; the plugin never changes it.\n",
+            text,
+        )
+        self.assertIn("- [paths: src/web/**] Format dates with the helper. Why: The person said so in the first session. (tester, 2026-12-06; id: format-dates-helper)\n", text)
+        with open(self.path("CLAUDE.md"), encoding="utf-8") as handle:
+            self.assertIn("`src/api/`", handle.read())  # the plugin never edits it
+        self.assertEqual(self.store.get("every-file-src-api-starts-owner").paths, ["src/api/**"])  # nor the entry
+
+    def test_once_the_entry_has_its_new_paths_the_mark_is_gone(self):
+        self.git("mv", "src/api", "src/http")
+        self.commit("rename api to http")
+        self.assertEqual(self.nsit("update", "every-file-src-api-starts-owner", "--path", "src/http/**")[0], 0)
+        text = self.starts()
+        self.assertNotIn("Stale", text)
+        self.assertIn("[paths: src/http/**]", text)
+
+    def test_giving_the_dead_path_again_does_not_hide_it(self):
+        self.git("rm", "-q", "-r", "src/api")
+        self.commit("drop the api")
+        self.assertEqual(self.nsit("update", "every-file-src-api-starts-owner", "--path", "src/api/**", "--path", "src/web/**")[0], 0)
+        self.assertEqual(self.store.get("every-file-src-api-starts-owner").paths_to_come, [])
+        self.assertIn("  - `every-file-src-api-starts-owner`: `src/api/**`\n", self.starts())
+
+    def test_many_stale_entries_are_counted_not_listed(self):
+        for number in range(9):
+            self.write("old%d/file.txt" % number, "x\n")
+            self.store.save(Entry(id="rule-%d" % number, rule="Rule number %d." % number, why="W.", who="Ada", when="2026-12-01", source="chat", paths=["old%d/**" % number]))
+        self.commit("more")
+        self.git("rm", "-q", "-r", *["old%d" % number for number in range(9)])
+        self.commit("drop them")
+        for number in range(3):
+            self.store.save(Entry(id="typo-%d" % number, rule="Typo %d." % number, why="W.", who="Ada", when="2026-12-01", source="chat", paths=["nowhere%d/**" % number]))
+        text = self.starts()
+        self.assertEqual(text.count("- Stale: "), 1)
+        self.assertEqual(text.count("\n  - `"), 10)
+        self.assertIn("  - `rule-8`: `old8/**`\n", text)
+        self.assertIn("  - and 2 more: `nsit list` shows every entry\n", text)
+        self.assertIn("  - `typo-0`: `nowhere0/**` (git has never had a file there)\n", text)
+        self.assertEqual(text.count('Stale: see "Needs attention".'), 12)
+        self.assertLessEqual(len(text), 9000)
 
 
 if __name__ == "__main__":
