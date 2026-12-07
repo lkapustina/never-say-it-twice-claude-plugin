@@ -5,6 +5,8 @@ this turn and may hold a lesson (it did not work again, or it worked again witho
 having been edited in between) and nothing was recorded since (post_tool_use.py keeps those
 notes), the hook hands Claude one question as `additionalContext`. Claude Code then lets
 Claude go on, so that it can record the lesson, or end the turn at once with nothing to record.
+The question is firmer when a failure read like a lesson and another command worked after it
+(failures.py has both wordings).
 
 It asks once per turn and never loops:
   - when Claude Code says the turn is already going on because of a Stop hook, nothing is asked;
@@ -26,10 +28,10 @@ def answer(call: dict, env: dict) -> Optional[str]:
     notes = turn.read()
     if "asked" in notes:
         return None
-    waiting = failures.open_failures(notes)
-    if not waiting or not turn.add(["asked"]):
+    text = failures.question(notes)
+    if not text or not turn.add(["asked"]):
         return None
-    return failures.ASK_AT_THE_END % failures.names_text(waiting)
+    return text
 
 
 def run(stdin_text: str, env: dict, out) -> int:

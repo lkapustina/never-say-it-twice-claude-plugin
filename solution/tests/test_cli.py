@@ -582,6 +582,117 @@ class GitUntilTest(GitCase):
         self.assertIn("--until-tag: the tag v2.0 exists already", err)
 
 
+class BranchInWordsTest(GitCase):
+    CHECKED = "  --until names the branch '%s', which is in this repository: the check was added for you, the same as --until-branch %s. The words are kept as you gave them.\n"
+
+    def until(self, words, rule="Leave the pricing page alone."):
+        code, out, err = self.nsit("add", "--id", "kept", "--rule", rule, "--why", "The redesign will replace it.", "--path", "src/web/**", "--until", words)
+        self.assertEqual((code, err), (0, ""))
+        text = self.read("kept")
+        self.assertIn('until: "%s"\n' % words, text)  # the words stay as they were given
+        os.remove(self.store.path("kept"))
+        return out, text
+
+    def test_words_that_name_a_branch_and_say_it_is_merged_get_the_check(self):
+        self.branch_with_work("redesign")
+        for words in ("the redesign branch is merged", "until branch redesign is merged", "the redesign branch has been merged into main", "Branch redesign gets merged."):
+            out, text = self.until(words)
+            self.assertRegex(text, r'until_check: "branch redesign @[0-9a-f]{12}"\n', words)
+            self.assertIn("  the plugin ends it by itself when the branch redesign is merged or gone\n", out)
+            self.assertIn(self.CHECKED % ("redesign", "redesign"), out)
+
+    def test_the_entry_then_ends_by_itself_when_the_branch_is_merged(self):
+        self.branch_with_work("redesign")
+        code, _out, err = self.nsit("add", "--id", "kept", "--rule", "Leave the pricing page alone.", "--why", "The redesign will replace it.", "--everywhere", "--until", "the redesign branch is merged")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Leave the pricing page alone.", self.starts())
+        self.assertIn("status: active\n", self.read("kept"))
+        self.git("merge", "-q", "--no-ff", "-m", "merge redesign", "redesign")
+        self.assertIn("Ended because the branch redesign is merged into main.", self.starts())
+        self.assertIn("status: expired\n", self.read("kept"))
+
+    def test_a_name_that_can_hardly_be_anything_else_counts_without_the_word_branch(self):
+        self.branch_with_work("feature/checkout-v2")
+        out, text = self.until("feature/checkout-v2 is merged")
+        self.assertRegex(text, r'until_check: "branch feature/checkout-v2 @[0-9a-f]{12}"\n')
+        self.assertIn(self.CHECKED % ("feature/checkout-v2", "feature/checkout-v2"), out)
+
+    def test_a_plain_word_without_the_word_branch_gets_a_note_and_no_check(self):
+        self.branch_with_work("redesign")
+        out, text = self.until("the redesign is merged")
+        self.assertNotIn("until_check", text)
+        self.assertIn("  note: there is a branch 'redesign' here. If --until means that branch, name it, and the plugin ends the entry by itself when it is merged: nsit update kept --until-branch redesign\n", out)
+        self.assertNotIn("the plugin ends it by itself", out)
+
+    def test_words_that_are_not_that_stay_words(self):
+        self.branch_with_work("redesign")
+        self.branch_with_work("checkout", "src/web/checkout.js")
+        self.git("branch", "empty")
+        for words in (
+            "the rewrite branch is merged",  # no such branch
+            "the redesign branch is reviewed",  # not merged
+            "the redesign branch and the checkout branch are merged",  # two branches
+            "the main branch is merged",  # the branch things are merged into
+            "the client signs off",
+        ):
+            out, text = self.until(words)
+            self.assertNotIn("until_check", text, words)
+            self.assertNotIn("the plugin ends it by itself", out, words)
+            self.assertNotIn("note:", out, words)
+        out, text = self.until("the empty branch is merged")  # nothing of its own: it counts as merged already
+        self.assertNotIn("until_check", text)
+        self.assertIn("  note: --until names the branch 'empty', but the branch empty is merged into main already, so the plugin cannot watch for that; the end stays in words\n", out)
+
+    def test_update_and_supersede_read_the_words_too(self):
+        self.branch_with_work("redesign")
+        entry_id = self.add("Leave the pricing page alone.", "--path", "src/web/**")
+        code, out, err = self.nsit("update", entry_id, "--until", "the redesign branch is merged")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(self.CHECKED % ("redesign", "redesign"), out)
+        self.assertRegex(self.read(entry_id), r'until_check: "branch redesign @[0-9a-f]{12}"\n')
+        code, out, err = self.nsit("update", entry_id, "--until", "the client signs off")  # a new end replaces the old one, check and all
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("until_check", self.read(entry_id))
+
+
+class WhoIsNoNameTest(ProjectCase):
+    NOTE = "  note: --who '%s' is a word for the person at the keyboard and no name, so the entry says what it says without --who: %s. When someone else decided it, give that name with --who.\n"
+
+    def test_a_word_for_the_person_at_the_keyboard_gets_the_default(self):
+        rules = ("Use tabs.", "Sort the imports.", "Squash every merge.", "Tag each release.", "Pin exact versions.", "Lint before a commit.", "Log as JSON.", "Keep handlers thin.", "Name branches by ticket.")
+        for rule, who in zip(rules, ("the user", "user", "me", "project owner", "the developer", "The User", "user (me)", "the project owner", "the user at the keyboard")):
+            code, out, err = self.nsit("add", "--rule", rule, "--why", WHY, "--everywhere", "--who", who)
+            self.assertEqual((code, err), (0, ""), who)
+            self.assertIn(self.NOTE % (who, "tester"), out)
+            self.assertEqual([entry.who for entry in self.store.load()[0] if entry.rule == rule], ["tester"], who)
+
+    def test_a_name_or_a_role_of_someone_else_is_kept(self):
+        rules = ("Use tabs.", "Sort the imports.", "Squash every merge.", "Tag each release.", "Pin exact versions.", "Lint before a commit.", "Log as JSON.")
+        for rule, who in zip(rules, ("Marta", "Marta (project owner)", "the client", "product owner", "the team", "Ada, the developer", "Dev Patel")):
+            code, out, err = self.nsit("add", "--rule", rule, "--why", WHY, "--everywhere", "--who", who)
+            self.assertEqual((code, err), (0, ""), who)
+            self.assertNotIn("note: --who", out)
+            self.assertEqual([entry.who for entry in self.store.load()[0] if entry.rule == rule], [who], who)
+
+    def test_for_a_lesson_the_default_is_nobody(self):
+        code, out, err = self.nsit("add", "--source", "failure", "--who", "the user", "--command", "make test", "--rule", "Run make setup once before make test.", "--why", "The test database is made by it.")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(self.NOTE % ("the user", "nobody: learned from a failed command"), out)
+        self.assertIn('who: "nobody: learned from a failed command"\n', self.read("run-make-setup-once-before-make"))
+
+    def test_update_and_supersede_do_the_same(self):
+        entry_id = self.add("Use tabs.", "--who", "Marta")
+        code, out, err = self.nsit("update", entry_id, "--who", "the user")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(self.NOTE % ("the user", "tester"), out)
+        self.assertIn('who: "tester"\n', self.read(entry_id))
+        code, out, err = self.nsit("supersede", entry_id, "--rule", "Use two spaces.", "--why", "The formatter does.", "--who", "project owner")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(self.NOTE % ("project owner", "tester"), out)
+        self.assertEqual(self.nsit("update", "use-two-spaces", "--who", "Oleg")[0], 0)
+        self.assertIn('who: "Oleg"\n', self.read("use-two-spaces"))
+
+
 class LessonTest(ProjectCase):
     def test_nobody_decided_a_lesson(self):
         code, out, err = self.nsit("add", "--source", "failure", "--command", "make test", "--rule", "Run make setup once before make test.", "--why", "The test database is made by it.")

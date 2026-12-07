@@ -166,11 +166,11 @@ class WithPythonTest(WrapperCase):
         stop = self.hook("stop", hook_event_name="Stop", prompt_id="p-1", stop_hook_active=False)
         self.assertEqual(sorted(stop), ["additionalContext", "hookEventName"])
         self.assertEqual(stop["hookEventName"], "Stop")
-        self.assertIn("`npm` and `make` failed in this turn", stop["additionalContext"])
+        self.assertIn("`npm` failed in this turn in a way that looked like the wrong tool or a missing step for this project (`make` failed as well)", stop["additionalContext"])
         self.assertEqual(self.hook("stop", hook_event_name="Stop", prompt_id="p-1", stop_hook_active=True), {})
         self.assertEqual(self.hook("stop", hook_event_name="Stop", prompt_id="p-1", stop_hook_active=False), {})
         with open(os.path.join(self.root, "plugin-data", "sessions", "session-1.turn")) as handle:
-            self.assertRegex(handle.read(), r"^turn:p-1\nfail:[0-9a-f]{16}:npm\nfail:[0-9a-f]{16}:make\nasked\n$")
+            self.assertRegex(handle.read(), r"^turn:p-1\nlesson:[0-9a-f]{16}:npm\nfail:[0-9a-f]{16}:make\nran\nasked\n$")
 
     def test_the_hook_blocks_what_breaks_a_rule_until_the_person_lifts_it(self):
         code, _out, err = self.sh(NSIT, "add", "--id", "no-edits", "--rule", "Never edit generated/ by hand.", "--why", WHY, "--breaks-path", "generated/**", "--instead", "Run make gen.", "--block")

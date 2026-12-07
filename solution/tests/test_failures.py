@@ -83,6 +83,22 @@ class KindTest(unittest.TestCase):
         self.assertEqual(failures.still_failing(["soft:aaaa:make"]), ["aaaa"])
         self.assertEqual(failures.open_failures(["soft:aaaa:make", "edit", "ok:aaaa"]), [])
         self.assertEqual(failures.open_failures(["soft:aaaa:make", "ok:aaaa"]), [("aaaa", "make")])
+        # A failure that read like a lesson, and whether another command worked after it.
+        self.assertEqual(failures.open_failures(["lesson:aaaa:npm"]), [("aaaa", "npm")])
+        self.assertEqual(failures.found_the_way(["lesson:aaaa:npm"]), [])
+        self.assertTrue(failures.waits_for_a_command(["lesson:aaaa:npm"]))
+        self.assertEqual(failures.found_the_way(["lesson:aaaa:npm", "ran"]), [("aaaa", "npm")])
+        self.assertFalse(failures.waits_for_a_command(["lesson:aaaa:npm", "ran"]))
+        self.assertEqual(failures.found_the_way(["lesson:aaaa:python", "fail:bbbb:make", "ok:bbbb"]), [("aaaa", "python")])
+        self.assertEqual(failures.found_the_way(["ran", "lesson:aaaa:npm"]), [])  # what worked before the failure says nothing
+        self.assertEqual(failures.found_the_way(["lesson:aaaa:npm", "fail:aaaa:npm", "ran"]), [("aaaa", "npm")])  # once a lesson, it stays one
+        self.assertEqual(failures.found_the_way(["fail:aaaa:make", "ran", "ok:aaaa"]), [])
+        self.assertEqual(failures.question(["lesson:aaaa:npm", "ran", "rec"]), "")
+        self.assertEqual(failures.question(["lesson:aaaa:npm", "edit", "ok:aaaa"]), "")  # the code was fixed
+        self.assertEqual(failures.question(["lesson:aaaa:npm", "ran"]), failures.ASK_FIRMLY % ("`npm`", ""))
+        self.assertEqual(failures.question(["lesson:aaaa:npm", "fail:bbbb:make", "ran"]), failures.ASK_FIRMLY % ("`npm`", " (`make` failed as well)"))
+        self.assertEqual(failures.question(["fail:bbbb:make", "ok:bbbb"]), failures.ASK_AT_THE_END % "`make`")
+        self.assertEqual(failures.question(["soft:bbbb:make"]), "")
         self.assertEqual(failures.names_text([("a", "npm")]), "`npm`")
         self.assertEqual(failures.names_text([("a", "npm"), ("b", "make")]), "`npm` and `make`")
         self.assertEqual(failures.names_text([("a", "npm"), ("b", "")]), "`npm` and 1 other command")
@@ -136,8 +152,44 @@ class AskTest(HookCase):
     def test_a_lesson_that_was_asked_about_and_not_recorded_is_asked_about_at_the_end(self):
         self.says("Run the tests.")
         self.assertEqual(self.failed("npm test", PNPM), failures.ASK)
-        self.worked("pnpm test")  # another program working does not settle it
+        self.worked("pnpm test")  # another program working does not settle it: it shows that the working way was found
+        self.assertEqual(self.stops(), failures.ASK_FIRMLY % ("`npm`", ""))
+
+    def test_a_lesson_with_the_working_way_found_is_asked_about_firmly(self):
+        # `python -m pytest` is not installed, `make test` misses its database, `make setup && make test` works.
+        self.says("Run the tests.")
+        self.assertEqual(self.failed("python -m pytest", "/usr/bin/python: No module named pytest"), failures.ASK)
+        self.assertEqual(self.failed("make test", "RuntimeError: the test database is missing", code=2), "")
+        self.worked("make setup && make test")
+        asked = self.stops()
+        self.assertEqual(asked, failures.ASK_FIRMLY % ("`python`", " (`make` failed as well)"))
+        self.assertIn("`python` failed in this turn in a way that looked like the wrong tool or a missing step for this project", asked)
+        self.assertIn("another command worked afterwards, and nothing was recorded in the project memory since", asked)
+        self.assertIn("record it now, unless an entry in the memory already says it", asked)
+        self.assertIn('Right: "Run make setup before make test." Wrong: "If make test fails, run make setup."', asked)
+        self.assertIn("Record nothing only if the memory already has it", asked)  # Claude is still free to record nothing
+        self.assertIn("You will not be asked again.", asked)
+        self.assertEqual(self.stops(active=True), "")  # once only
+        self.assertEqual(self.stops(), "")
+
+    def test_the_firm_question_is_only_for_a_lesson_after_which_something_worked(self):
+        self.says("Run the tests.")
+        self.failed("npm test", PNPM)
+        self.assertEqual(self.stops(), failures.ASK_AT_THE_END % "`npm`")  # nothing worked: the soft question
+        self.says("Try again.")
+        self.failed("npm test", PNPM)
+        self.worked("ls -la")  # a listing is no working way
+        self.worked("nsit list")
         self.assertEqual(self.stops(), failures.ASK_AT_THE_END % "`npm`")
+        self.says("Build it.")
+        self.failed("make build", "make: *** [Makefile:3: build] Error 1", code=2)  # unclear, not a lesson
+        self.worked("pnpm build")
+        self.assertEqual(self.stops(), failures.ASK_AT_THE_END % "`make`")
+        self.says("And the tests once more.")
+        self.failed("npm test", PNPM)
+        self.worked("pnpm test")
+        self.worked("nsit add --source failure --command 'npm test' --rule 'Run the tests with pnpm test.' --why 'The workspace uses pnpm.'")
+        self.assertEqual(self.stops(), "")  # recorded: nothing is asked
 
     def test_a_fixed_bug_settles_it(self):
         self.says("Fix the build.")
@@ -247,7 +299,7 @@ class AskTest(HookCase):
             self.assertNotIn(word, text, word)
         for name, content in kept.items():
             for line in content.splitlines():
-                self.assertRegex(line, r"^(turn:[0-9a-z_-]+|(fail|soft):[0-9a-f]{16}(:[a-z-]+[0-9]{0,2})?|ok:[0-9a-f]{16}|edit|rec|asked|[0-9a-f]{16})$", name)
+                self.assertRegex(line, r"^(turn:[0-9a-z_-]+|(fail|soft|lesson):[0-9a-f]{16}(:[a-z-]+[0-9]{0,2})?|ok:[0-9a-f]{16}|edit|rec|ran|asked|[0-9a-f]{16})$", name)
         self.assertEqual(self.files(), [])  # and nothing at all in the project's memory
 
     def test_a_subagent_gets_the_note_and_the_main_conversation_no_question_about_it(self):

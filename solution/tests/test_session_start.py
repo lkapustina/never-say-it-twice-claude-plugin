@@ -66,6 +66,7 @@ class IndexTest(SessionStartCase):
         self.assertIn("\n- Rule number 7 about module 7. (id: rule-007)\n", text)
         self.assertNotIn("Reason 7,", text)
         self.assertIn("## Keeping the memory", text)
+        self.assertIn('"Marta wants handlers to return plain dicts", "Oleg asked us to keep the v1 endpoints" and "Anna prefers one commit per PR" are entries, with that person as who.', text)
 
     def many(self, everywhere, scoped):
         """Entries of a realistic length: a rule of about 100 characters and a reason of about 110."""

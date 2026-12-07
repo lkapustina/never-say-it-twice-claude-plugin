@@ -8,10 +8,13 @@ PostToolUse also runs after Edit, Write and NotebookEdit. A call that guard.py l
 although it breaks a rule, after the reminder, is counted here, once it has really run.
 
   after a failure   a failure that reads like a lesson gets a note for Claude, once per program
-                    in a session; that one and an unclear one are noted for the turn.
+                    in a session; every failure that is not an answer is noted for the turn,
+                    with its group.
   after a success   it is noted that a program which failed earlier in the turn works now, that
-                    a file was edited (Edit, Write, NotebookEdit), or that an `nsit` command
-                    recorded something: from these the Stop hook tells a fixed bug from a lesson.
+                    a file was edited (Edit, Write, NotebookEdit), that an `nsit` command
+                    recorded something, or that some command worked after a failure that read
+                    like a lesson: from these the Stop hook tells a fixed bug from a lesson, and
+                    chooses how firmly to ask.
 
 Nothing of the command line or of the output is kept: see failures.py.
 """
@@ -39,7 +42,7 @@ def after_failure(call: dict, env: dict) -> Optional[str]:
     found = failures.programs(command)
     agent = call.get("agent_id")
     if not agent:  # the question at the end of the turn goes to the main conversation only
-        _turn(call, env).add([program.token("soft" if group == "code" else "fail") for program in found])
+        _turn(call, env).add([program.token({"code": "soft", "lesson": "lesson"}.get(group, "fail")) for program in found])
     if group != "lesson":
         return None
     asked = Shown(env, call.get("session_id"), agent, kind="fails")
@@ -60,7 +63,7 @@ def after_success(call: dict, env: dict) -> None:
         return
     turn = _turn(call, env)
     notes = turn.read()
-    if not any(note.startswith(("fail:", "soft:")) for note in notes):
+    if not any(note.startswith(failures.NOTED) for note in notes):
         return
     if tool in guard.CHANGE_TOOLS:
         if notes[-1:] != ["edit"]:
@@ -70,7 +73,10 @@ def after_success(call: dict, env: dict) -> None:
         turn.add(["rec"])
         return
     failing = failures.still_failing(notes)
-    works = ["ok:" + program.hash for program in failures.programs(command) if program.hash in failing]
+    ran = failures.programs(command)
+    works = ["ok:" + program.hash for program in ran if program.hash in failing]
+    if not works and ran and failures.waits_for_a_command(notes):
+        works = ["ran"]  # a command worked after a failure that read like a lesson
     if works:
         turn.add(works)
 

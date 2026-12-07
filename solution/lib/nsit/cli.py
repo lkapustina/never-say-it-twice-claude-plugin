@@ -71,6 +71,7 @@ class Run(object):
         self.today = today
         self._known = None  # type: Optional[List[secretscan.Known]]
         self._files = None  # type: Optional[instructions.Files]
+        self.notes = []  # type: List[str]  # what the command put right by itself, said after the entry; "{id}" is the entry's id
 
     def files(self) -> instructions.Files:
         """The project's instruction files (CLAUDE.md and the like), read once."""
@@ -249,6 +250,67 @@ def _apply_breaks(args: argparse.Namespace, run: Run, entry: Entry) -> bool:
     return changed
 
 
+_MERGED = re.compile(r"(?i)(?<![A-Za-z])merg(?:e|ed|es|ing)(?![A-Za-z])")
+_SAYS_BRANCH = re.compile(r"(?i)(?<![A-Za-z])branch(?![A-Za-z])")
+_A_REF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+_NO_BRANCH_NAME = frozenset(
+    "the a an branch branches is are was were has have had been be being gets get got into onto to in on of until till when once after as soon "
+    "and or it its merged merge merges merging gone deleted pr pull request back done finished completed fully finally".split()
+)
+MOST_NAMES = 12
+
+
+def _branch_in_words(text: str, run: Run) -> str:
+    """The check for an end given in words that name a branch of this repository and say it is merged
+    ("the redesign branch is merged"). "" when the words are not that, or the check cannot be made here.
+
+    A name that is a plain word ("redesign") counts when the words also say "branch"; one that
+    can hardly be anything else ("feature/checkout", "redesign-2") counts on its own. Two
+    branches named: nothing is added, the words stay words.
+    """
+    if not _MERGED.search(text):
+        return ""
+    root, env = run.store.root, run.env
+    mains = None  # type: Optional[List[str]]
+    named, plain = [], []  # type: Tuple[List[str], List[str]]
+    seen = set()
+    for word in _A_REF_NAME.findall(text):
+        word = word.rstrip("./-")
+        if len(word) < 2 or word.lower() in _NO_BRANCH_NAME or word in seen or parse_check("branch " + word) is None:
+            continue
+        seen.add(word)
+        if len(seen) > MOST_NAMES:
+            break
+        refs = gitlocal.branch_refs(root, env, word)
+        if not refs:
+            continue
+        if mains is None:
+            mains = gitlocal.main_refs(root, env)
+        if any(ref in mains for ref in refs):
+            continue  # the branch things are merged into
+        (plain if re.match(r"^[a-z]+$", word) and not _SAYS_BRANCH.search(text) else named).append(word)
+    if len(named) != 1:
+        if not named and len(plain) == 1:
+            run.notes.append(
+                "  note: there is a branch '%s' here. If --until means that branch, name it, and the plugin ends the entry by "
+                "itself when it is merged: nsit update {id} --until-branch %s" % (plain[0], plain[0])
+            )
+        return ""
+    name = named[0]
+    met, found = until.check_met(("branch", name, ""), root, env)
+    if met is None:
+        return ""
+    if met:
+        run.notes.append("  note: --until names the branch '%s', but %s already, so the plugin cannot watch for that; the end stays in words" % (name, found))
+        return ""
+    commit = gitlocal.commit_of(root, env, name)
+    run.notes.append(
+        "  --until names the branch '%s', which is in this repository: the check was added for you, the same as "
+        "--until-branch %s. The words are kept as you gave them." % (name, name)
+    )
+    return "branch %s%s" % (name, " @" + commit if commit else "")
+
+
 def _end(args: argparse.Namespace, run: Run) -> Optional[Tuple[str, str]]:
     """The end the command line asks for, as (until, until_check). None when it says nothing about the end."""
     checks = [(kind, getattr(args, "until_" + kind)) for kind in ("branch", "tag", "path", "gone") if getattr(args, "until_" + kind) is not None]
@@ -267,7 +329,7 @@ def _end(args: argparse.Namespace, run: Run) -> Optional[Tuple[str, str]]:
                 % (day, until.weekday(day), until.weekday(run.today), run.today),
             )
     if not checks:
-        return text, ""
+        return text, (_branch_in_words(text, run) if text and not day else "")
     kind, value = checks[0]
     check = "%s %s" % (kind, clean(value))
     parsed = parse_check(check)
@@ -363,6 +425,9 @@ def _describe(run: Run, entry: Entry, entries: List[Entry], skip: Sequence[str] 
         run.say("  note: the day %s stands among other words, so the plugin will not end the entry by itself. For that, pass the day alone: nsit update %s --until %s" % (inside, entry.id, inside))
     if check:
         run.say("  the plugin ends it by itself when %s" % until.in_words(check[0], check[1]))
+    for note in run.notes:
+        run.say(note.replace("{id}", entry.id))
+    del run.notes[:]
     if entry.blocked:
         run.say("  blocked: the plugin denies %s from now on, in every session; only the person can lift that" % entry.breaks_text())
     elif entry.guarded and entry.block == "off":
@@ -457,11 +522,33 @@ def _check_repeats(run: Run, entry: Entry) -> None:
             raise Stop(DUPLICATE, REPEATS % (item.line.place, item.line.quoted(160)))
 
 
-def _who(args: argparse.Namespace, run: Run) -> str:
-    """Who decided it. A lesson from a failure was decided by nobody, unless the command line names someone."""
-    if args.who:
-        return clean(args.who)
-    return NOBODY if clean(args.source or "").lower() == "failure" else clean(run.who())
+# Words for the person at the keyboard: they name nobody, and the next reader cannot tell who that was.
+_AT_THE_KEYBOARD = frozenset("user me i myself owner developer dev person human author you operator programmer engineer requester".split())
+_SAYS_NO_MORE = frozenset("the a an this that my our current present project repo repository codebase code at keyboard of in here".split())
+
+
+def is_no_name(who: str) -> bool:
+    """Whether `--who` is only a word for the person at the keyboard: "the user", "me", "project owner", "the developer"."""
+    words = [word for word in re.findall(r"[a-z]+", who.lower()) if word not in _SAYS_NO_MORE]
+    return bool(words) and all(word in _AT_THE_KEYBOARD for word in words)
+
+
+def _who(args: argparse.Namespace, run: Run, source: Optional[str] = None) -> str:
+    """Who decided it. A lesson from a failure was decided by nobody, unless the command line names someone.
+
+    A word for the person at the keyboard ("the user") is no name: the default is used in its place, and said.
+    """
+    given = clean(args.who or "")
+    if given and not is_no_name(given):
+        return given
+    lesson = clean(source if source is not None else (args.source or "")).lower() == "failure"
+    who = NOBODY if lesson else clean(run.who())
+    if given:
+        run.notes.append(
+            "  note: --who '%s' is a word for the person at the keyboard and no name, so the entry says what it says without "
+            "--who: %s. When someone else decided it, give that name with --who." % (given, who)
+        )
+    return who
 
 
 def _add(args: argparse.Namespace, run: Run) -> int:
@@ -525,11 +612,14 @@ def _update(args: argparse.Namespace, run: Run) -> int:
     entry, entries = _active(run, args.id)
     old_rule = entry.rule
     changed = False
-    for name in ("rule", "why", "who", "source"):
+    for name in ("rule", "why", "source"):
         value = getattr(args, name)
         if value is not None:
             setattr(entry, name, clean(value))
             changed = True
+    if args.who is not None:
+        entry.who = _who(args, run, source=entry.source)
+        changed = True
     end = _end(args, run)
     if end is not None:  # a new end replaces the old one, words and check together
         entry.until, entry.until_check = end

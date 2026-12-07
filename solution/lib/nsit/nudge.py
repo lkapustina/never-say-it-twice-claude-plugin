@@ -8,7 +8,13 @@ Plain pattern matching on the message, no model is asked. Four kinds of message 
     branch", "That's not right, migrations live in db/";
   - a complaint that something happened again: "you did it again", "wrong again", "this is the
     third time you ...", "I told you twice". The line then also says to turn the rule's block on;
-  - a bare standing order about how to work: "Never push to main."
+  - a bare standing order about how to work: "Never push to main.";
+  - one that passes on what a named person wants, prefers, asks for, insists on, expects or says:
+    "Marta wants handlers to return plain dicts", "Oleg asked us to keep the v1 endpoints",
+    "since Anna prefers one commit per PR", "Per Aurelio, ...", "Ximena's rule is ...". A name is a capitalised word
+    that is not a pronoun, a tool or a plain word of software work ("Python wants ...", "It wants
+    ...", "Linter says ..."); in small letters only where a clause starts ("lucia wants ...").
+    What a person only "says" counts when the rest of the sentence reads like a rule.
 
 Words that are just as common in a plain request for the task at hand ("always", "never", "must",
 "instead of", "rather than", "prefer", "by default", "next time", "that's wrong") do not count on
@@ -183,6 +189,148 @@ _AT_HAND = re.compile(
     r"|that\s+(?:one|file|function|method|class|test|line|case|part|bit|branch|pr|commit|loop|query))(?![A-Za-z])"
 )
 
+# "Marta wants handlers to return plain dicts." Someone's wish, passed on. The word before the verb must read as
+# a person's name: capitalised, and none of the words below, which are just as often in front of "wants" or "says".
+_NOT_A_PERSON = frozenset(
+    """
+    i you he she it we they this that these those there here who what which whoever whatever someone somebody anyone
+    anybody everyone everybody nobody noone none nothing something anything everything one each either neither both all
+    some any many most few several other others another such same my your his her its our their mine yours the an
+    and or but so if when while once until unless because since although though then also still just only even maybe
+    perhaps actually however therefore otherwise meanwhile anyway well ok okay yes no yeah nope sure right now today
+    tomorrow yesterday later soon first second next last finally again never always sometimes often usually already
+    hey hi hello thanks thank please sorry btw fyi ps note how why where whether nobody people folks guys
+    monday tuesday wednesday thursday friday saturday sunday january february march april may june july august
+    september october november december
+
+    user users customer customers client clients consumer consumers caller callers dev devs developer developers
+    reviewer reviewers person tester testers stakeholder stakeholders
+    compiler linter lint parser lexer function method class module component handler handlers router controller model
+    view template query request response error exception log logs output input message ticket issue bug doc docs
+    documentation spec specs readme changelog test tests suite build ci cd pipeline workflow action job runner
+    formatter validator type types typechecker checker runtime interpreter browser browsers database db backend
+    frontend server service services gateway library lib package framework plugin hook hooks script command config
+    configuration schema api endpoint endpoints route middleware code repo repository branch commit precommit pre pr
+    review standup meeting sprint story task tool tools system os kernel shell terminal console editor ide debugger
+    profiler installer bundler transpiler loader cache queue worker scheduler cron proxy firewall driver adapter
+    wrapper sdk cli ui ux app application site page form field button table column row index key value variable
+    constant argument parameter flag option setting env environment production prod staging qa law policy contract
+    standard convention rule guideline stack trace stacktrace traceback tooltip banner label header title screen
+    screenshot popup dialog modal alert warning toast notification email mail report status dashboard monitor metrics
+    chart graph auth billing checkout payments search admin core platform mobile web data analytics infra identity
+    notifications orders inventory catalog accounts login signup upstream downstream vendor provider customer
+
+    python ruby java kotlin swift rust go golang node deno bun php perl lua scala elixir erlang haskell clojure dart
+    flutter julia zig nim javascript typescript js ts jsx tsx html css sass scss less json yaml toml xml sql graphql
+    grpc rest http https tcp ssh ssl tls dns react vue angular svelte solid nuxt remix gatsby astro ember backbone
+    jquery redux mobx vuex pinia express koa fastify nest hapi django flask fastapi rails sinatra laravel symfony spring
+    quarkus micronaut hibernate phoenix gin echo fiber actix rocket webpack vite rollup parcel esbuild babel swc turbo
+    turbopack nx lerna bazel gradle maven ant make cmake ninja meson cargo npm npx pnpm yarn pip pipenv poetry uv
+    conda brew apt yum dnf pacman composer gem nuget cocoapods jest vitest mocha chai jasmine karma cypress playwright
+    puppeteer selenium pytest unittest tox nox rspec minitest junit testng phpunit eslint prettier stylelint tslint
+    biome ruff black flake8 pylint mypy pyright isort rubocop clippy rustfmt gofmt golint checkstyle sonar sonarqube
+    git github gitlab bitbucket gitea svn mercurial jenkins travis circle circleci teamcity bamboo argo argocd flux
+    tekton drone buildkite docker podman kubernetes helm compose swarm nomad terraform pulumi ansible puppet chef
+    vagrant packer consul vault aws azure gcp google amazon microsoft apple cloudflare vercel netlify heroku render fly
+    digitalocean linode firebase supabase postgres postgresql mysql mariadb sqlite oracle mongo mongodb redis
+    memcached elastic elasticsearch opensearch kafka rabbit rabbitmq nats cassandra dynamo dynamodb snowflake bigquery
+    clickhouse nginx apache caddy traefik envoy istio haproxy sentry datadog grafana prometheus kibana splunk newrelic
+    honeycomb stripe paypal twilio sendgrid mailgun okta keycloak cognito linux ubuntu debian fedora centos alpine
+    windows macos mac ios android unix bash zsh fish powershell cmd chrome firefox safari edge opera webkit vim neovim
+    emacs vscode cursor xcode intellij pycharm webstorm eclipse slack jira confluence notion linear trello asana figma
+    zoom teams discord claude copilot chatgpt openai anthropic gemini llm ai gpt swagger openapi postman insomnia curl
+    wget prisma sequelize typeorm sqlalchemy alembic knex drizzle mongoose liquibase flyway tailwind bootstrap material
+    chakra storybook lighthouse dependabot renovate snyk codecov coveralls husky oauth jwt saml ldap cors csrf excel
+    word outlook gmail shellcheck hadolint yamllint markdownlint staticcheck vale codespell bandit semgrep trivy gitleaks
+    commitlint lefthook tsc vet cppcheck clang gcc rustc javac msbuild dotnet xcodebuild gradlew mvnw sphinx mkdocs
+    pandoc latex gunicorn uvicorn celery airflow dbt spark hadoop pandas numpy torch tensorflow section chapter appendix
+    figure item step line
+    """.split()
+)
+_WHO = r"(?P<who>(?:[^\W\d_]['’])?[^\W\d_]{2,}(?:[-'’][^\W\d_]+)?)"
+_FROM_WHERE = r"(?:\s+(?:from|on|in|at)\s+(?:the\s+)?[\w-]+(?:\s+[\w-]+){0,2}?)?"
+_AND_HOW = r"(?:(?:also|still|really|always|now|just|explicitly|specifically|strongly|clearly|only|usually|generally|apparently|definitely)\s+)?"
+_NAMED = re.compile(
+    r"""(?ix)(?<![\w'’-])""" + _WHO + _FROM_WHERE + r""",?\s+(?:has\s+|had\s+)?""" + _AND_HOW + r"""(?:
+        (?P<us>(?:wants|wanted|expects|expected|asks|asked|told|needs)\s+(?:us|me|everyone|the\s+team)\s+(?:(?:not\s+)?to|that)(?![A-Za-z])
+          | (?:asks|asked)\s+(?:us|me)\s+for(?![A-Za-z]))
+      | (?P<says>(?:says|said|mentioned|told\s+(?:me|us|everyone))(?!\s+(?:not\s+)?to(?![A-Za-z])))
+      | (?:says|said)\s+(?:not\s+)?to | told\s+(?:me|us|everyone)\s+(?:not\s+)?to
+      | expects | expected
+      | (?P<wish>wants | wanted | prefers | preferred | insists | insisted
+          | would\s+(?:prefer|like|rather|want) | (?:doesn['’]?t|does\s+not|didn['’]?t|did\s+not|won['’]?t|will\s+not)\s+(?:want|like|accept|allow)
+          | asks\s+(?:for|that|us|me|everyone) | asked\s+(?:for|that|us|me|everyone|the\s+team|(?:not\s+)?to))
+    )(?![A-Za-z])"""
+)
+# "Per Aurelio, docstrings are Google style."
+_PER = re.compile(r"(?i)(?<![A-Za-z])(?:as\s+per|per|according\s+to)\s+" + _WHO + r"(?![\w'’-])(?!\s+(?:the|a|an|our|your|my)\s)")
+# "Ximena's requirement is a limit per API key."
+_WHOSE = re.compile(
+    r"(?i)(?<![\w'’-])(?P<who>[^\W\d_]{2,}(?:-[^\W\d_]+)?)['’]s\s+(?:requirement|rule|preference|decision|call|policy|request|wish|condition|ask)(?![A-Za-z])"
+)
+# Where a sentence or a clause starts: there a name typed in small letters is read as one too ("lucia wants ...").
+_CLAUSE_START = re.compile(r"(?i)(?:^|[.!?\n:;]\s*|(?<![A-Za-z])(?:and|but|btw|also|since|because|as|fyi|so)[,:]?\s+)$")
+_TWO_NAMED = re.compile(
+    r"""(?ix)(?<![\w'’-])(?P<first>[^\W\d_]{2,})\s+and\s+""" + _WHO + r"""\s+(?:both\s+|all\s+)?""" + _AND_HOW
+    + r"""(?:want|prefer|insist|expect|(?:would|['’]d)\s+(?:prefer|like|rather)|ask(?:ed)?\s+(?:for|that|us|me)|(?:don['’]?t|do\s+not)\s+want)(?![A-Za-z])"""
+)
+# What a person "says" is as often news about the task ("Tomas says the login page is down"): it counts when the
+# rest of the sentence reads like a rule.
+_RULE_WORDS = re.compile(
+    r"(?i)(?<![A-Za-z])(?:we|us|our|everyone|every|each|all|any|no|not|never|always|only|must|should|shouldn['’]?t|needs?\s+to|ha(?:ve|s)\s+to"
+    r"|don['’]?t|do\s+not|doesn['’]?t|can['’]?t|cannot|may\s+not|(?:it['’]?s|is|are)\s+(?:fine|ok|okay|enough|allowed|forbidden|required|mandatory)"
+    r"|prefers?|rather|instead|stop|avoid|keep|use|stick|(?:go(?:es)?|lives?|stays?|sits?)\s+(?:in|into|to|through|under|next\s+to)|belongs?)(?![A-Za-z])"
+)
+_DETERMINER = re.compile(r"(?i)(?<![A-Za-z])(?:the|a|an|our|my|your|this|their|its|his|her|some|any|each|every|no)\s+$")
+_SENTENCE_REST = re.compile(r"[.!?](?:\s|$)|\n")
+_QUESTION_START = re.compile(
+    r"(?i)^\s*(?:is|are|was|were|does|do|did|can|could|should|shall|would|will|has|have|what|which|why|how|when|where|who|any\s+idea)(?![A-Za-z])"
+)
+
+
+def _in_a_question(message: str, start: int, end: int) -> bool:
+    """Whether the words stand in a sentence that starts like a question and ends with a question mark."""
+    closing = _SENTENCE_REST.search(message, end)
+    return bool(closing and closing.group(0)[:1] == "?" and _QUESTION_START.match(_SENTENCE_REST.split(message[:start])[-1]))
+
+
+def _a_name(word: str, any_case: bool = False) -> bool:
+    """Whether the word reads as a person's name: Marta, Jean-Luc, O'Brien. No pronoun, tool or plain word of the trade."""
+    parts = re.split(r"[-'’]", word)
+    if any(part.lower() in _NOT_A_PERSON for part in parts) or word.lower() in _NOT_A_PERSON:
+        return False
+    if any_case:
+        return len(word) > 2
+    first = parts[0]
+    if not (first[:1].isupper() and (len(first) == 1 or first[1:].islower())) or len(parts[-1]) < 2:
+        return False
+    return all(part.islower() or (part[:1].isupper() and part[1:].islower()) for part in parts[1:])  # Seo-yeon, Jean-Luc
+
+
+def names_a_wish(message: str) -> bool:
+    """Whether the message passes on what a named person wants, prefers, asks for, insists on, expects or says."""
+    for match in _NAMED.finditer(message):
+        before = message[max(0, match.start() - 12):match.start()]
+        if _ASKED.search(before) or _DETERMINER.search(before) or _in_a_question(message, match.start(), match.end()):
+            continue  # "if Marta wants ...", "the Gateway expects ...", "Is it true that Marta wants ...?"
+        # In small letters it is read as a name only with "us" or "me" in a message typed all in small letters
+        # ("marta asked us to ..."), or where a clause starts, with a verb that tools seldom take ("lucia wants ...").
+        relaxed = (bool(match.group("us")) and message == message.lower()) or (
+            bool(match.group("us") or match.group("wish")) and _CLAUSE_START.search(message[:match.start()]) is not None
+        )
+        if not _a_name(match.group("who"), any_case=relaxed):
+            continue
+        if match.group("says") and not _RULE_WORDS.search(_SENTENCE_REST.split(message[match.end():match.end() + 200])[0]):
+            continue
+        return True
+    if any(_a_name(match.group("who")) for found in (_PER, _WHOSE) for match in found.finditer(message)):
+        return True
+    for match in _TWO_NAMED.finditer(message):
+        if _a_name(match.group("who")) and _a_name(match.group("first")) and not _ASKED.search(message[max(0, match.start() - 12):match.start()]):
+            return True
+    return False
+
+
 RECORD = (
     "This message may hold a decision, a correction or a rule for later sessions. If it does, record it with the `" + SKILL + "` "
     "skill (`nsit add`; `nsit update`, `supersede` or `retire` for an entry it changes) before you end this turn. "
@@ -192,6 +340,10 @@ NO_VALUE = " It also holds what looks like a secret (%s): never put that value i
 WHICH_DAY = " If it was decided on an earlier day, pass that day with `--when YYYY-MM-DD` and not today's date."
 UNTIL_DAY = " If it holds until a day, pass that day alone, `--until YYYY-MM-DD`: the plugin then ends the entry by itself."
 TODAY = " Today is %s %s."
+NAMED = (
+    " It passes on what a named person wants: if that says how the project is to be done, and not only this task, it "
+    "is an entry, with that person as `--who`."
+)
 BROKEN_AGAIN = (
     " It reads as if a rule was broken again. If so, name the action that breaks the rule and turn its block on, so that the "
     "plugin denies that action from now on instead of reminding: `nsit update <id> --breaks-command '...' --broken` or "
@@ -221,7 +373,7 @@ def reads_like_a_decision(message: str) -> bool:
         if (match.group("we") or match.group("habit")) and _ASKED.search(message[max(0, match.start() - 12):match.start()]):
             continue
         return True
-    if says_again(message) or _standing_order(message):
+    if says_again(message) or _standing_order(message) or names_a_wish(message):
         return True
     return _WRONG.search(message) is not None and _PROJECT.search(message) is not None
 
@@ -231,6 +383,8 @@ def line(message: str, root: str, env: dict, today: Optional[datetime.date] = No
     if not reads_like_a_decision(message):
         return None
     text = RECORD
+    if names_a_wish(message):
+        text += NAMED
     if says_again(message):
         text += BROKEN_AGAIN
     kinds = secretscan.scan(message, secretscan.project_secrets(root, env))

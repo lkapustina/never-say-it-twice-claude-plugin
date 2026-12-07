@@ -16,8 +16,8 @@ when a session starts.
   <session>[.<agent>].turn           notes about the turn in progress (Turn): its id from Claude
                                      Code, `grant:<entry id>`, `pass:<entry id>`, `wish:<entry id>`,
                                      `denied:<entry id>`, `broke:<entry id>:<id of the tool call>`,
-                                     `fail:` or `soft:<hash>[:<program name>]`, `ok:<hash>`, `edit`,
-                                     `rec`, `asked`
+                                     `fail:`, `soft:` or `lesson:<hash>[:<program name>]`,
+                                     `ok:<hash>`, `edit`, `ran`, `rec`, `asked`
 
 Nothing of what was said, of a command line or of a command's output is ever written here:
 ids, hashes and plain program names only.

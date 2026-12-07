@@ -22,6 +22,11 @@ So a failure is put in one of four groups, by plain pattern matching on what the
               was fixed). A program that worked again with no file edited in between is not
               settled: another step made it work, and that step may be the lesson.
 
+The question at the end of the turn is asked once, in one of two wordings. When a failure that
+read like a lesson is still not settled and another command worked after it, the question is
+firm: the working way was found, so it is to be recorded now unless the memory has it. In every
+other case it is the soft one: record it if there is something to record.
+
 What is kept about a failure, in the session's files, is a hash of the program's name and
 first words ("npm test") and, when it is a plain word, the program's name. Never the command
 line and never its output: both can hold secrets.
@@ -115,6 +120,19 @@ ASK_AT_THE_END = (
 )
 
 
+ASK_FIRMLY = (
+    "Asked once by the never-say-it-twice plugin, before this turn ends: %s failed in this turn in a way that looked "
+    "like the wrong tool or a missing step for this project%s, another command worked afterwards, and nothing was "
+    "recorded in the project memory since. So the working way was found in this turn: record it now, unless an entry "
+    "in the memory already says it, with the `never-say-it-twice:remember` skill: `nsit add --source failure "
+    "--command '<the first words of the command that failed>' --rule '<what to do from the start>' --why '<why it "
+    "fails without that>'`. " + HOW_TO_WORD + " Record nothing only if the memory already has it, or the failure had "
+    "nothing to do with how this project works (a slip in the command, a one-off). Either way, end the turn by giving "
+    "the person your answer once more as you gave it, with one line added only if you recorded something; do not "
+    "mention this question. You will not be asked again."
+)
+
+
 class Failed(object):
     """One program of a command line, as it is kept: a hash, and its name when that is a plain word."""
 
@@ -123,7 +141,7 @@ class Failed(object):
         self.name = name if _PLAIN_NAME.match(name) else ""
 
     def token(self, kind: str = "fail") -> str:
-        """`fail:` for a failure that may be a lesson as it stands, `soft:` for one that reads like the code's own report."""
+        """`lesson:` for a failure that read like a lesson, `fail:` for an unclear one, `soft:` for one that reads like the code's own report."""
         return kind + ":" + self.hash + (":" + self.name if self.name else "")
 
 
@@ -175,9 +193,13 @@ def kind(output: str, command: str) -> str:
     return "code" if _CODE.search(output) else "unclear"
 
 
+KINDS = ("fail", "soft", "lesson")
+NOTED = tuple(kind + ":" for kind in KINDS)
+
+
 def _states(notes: Sequence[str]) -> Tuple[List[str], dict]:
     """The failures of a turn that are not settled: their hashes in order, and for each
-    [name, edited since, worked again, read like the code's own report]."""
+    [name, edited since, worked again, kind of note, another command worked since]."""
     state = {}  # type: dict
     order = []  # type: List[str]
     for note in notes:
@@ -188,11 +210,19 @@ def _states(notes: Sequence[str]) -> Tuple[List[str], dict]:
         elif note == "edit":  # a file was changed with Edit, Write or NotebookEdit
             for found in state.values():
                 found[1] = True
-        elif parts[0] in ("fail", "soft") and len(parts) >= 2:
+        elif note == "ran":  # a command worked
+            for found in state.values():
+                found[4] = True
+        elif parts[0] in KINDS and len(parts) >= 2:
+            kind = parts[0]
             if parts[1] not in state:
                 order.append(parts[1])
-            state[parts[1]] = [parts[2] if len(parts) > 2 else "", False, False, parts[0] == "soft"]
+            elif state[parts[1]][3] == "lesson":
+                kind = "lesson"  # it read like a lesson once in this turn: that stays
+            state[parts[1]] = [parts[2] if len(parts) > 2 else "", False, False, kind, False]
         elif parts[0] == "ok" and len(parts) == 2 and parts[1] in state:
+            for found in state.values():
+                found[4] = True
             if state[parts[1]][1]:  # the code was changed in between, and now it works: the code was at fault
                 del state[parts[1]]
                 order.remove(parts[1])
@@ -210,7 +240,31 @@ def open_failures(notes: Sequence[str]) -> List[Tuple[str, str]]:
     failure that read like the code's own report is open only in the second case.
     """
     order, state = _states(notes)
-    return [(found, state[found][0]) for found in order if state[found][2] or not state[found][3]]
+    return [(found, state[found][0]) for found in order if state[found][2] or state[found][3] != "soft"]
+
+
+def found_the_way(notes: Sequence[str]) -> List[Tuple[str, str]]:
+    """The open failures (hash, name) that read like a lesson and after which another command worked."""
+    order, state = _states(notes)
+    return [(found, state[found][0]) for found in order if state[found][3] == "lesson" and state[found][4]]
+
+
+def waits_for_a_command(notes: Sequence[str]) -> bool:
+    """Whether a failure that read like a lesson is open and no command has worked since."""
+    _order, state = _states(notes)
+    return any(found[3] == "lesson" and not found[4] for found in state.values())
+
+
+def question(notes: Sequence[str]) -> str:
+    """The question for the end of the turn, or "" when no failure of the turn is open."""
+    waiting = open_failures(notes)
+    if not waiting:
+        return ""
+    firm = found_the_way(notes)
+    if not firm:
+        return ASK_AT_THE_END % names_text(waiting)
+    rest = [found for found in waiting if found not in firm and found[1] not in [name for _hash, name in firm]]
+    return ASK_FIRMLY % (names_text(firm), " (%s failed as well)" % names_text(rest) if rest else "")
 
 
 def still_failing(notes: Sequence[str]) -> List[str]:

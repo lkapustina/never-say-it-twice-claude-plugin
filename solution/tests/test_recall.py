@@ -4,6 +4,7 @@ import io
 import json
 import os
 import time
+import tempfile
 import unittest
 
 from helpers import GitCase, HookCase, fake
@@ -512,6 +513,67 @@ class DecisionWordsTest(unittest.TestCase):
             "Don't merge on red CI, no matter how small the change is.",
         ):
             self.assertTrue(nudge.reads_like_a_decision(message), message)
+
+    def test_what_a_named_person_wants_gets_the_line(self):
+        for message in (
+            "Marta wants handlers to return plain dicts, not Response objects, since the gateway team parses them. Add a /health handler to src/api/handlers.py.",
+            "Oleg asked us to keep the v1 endpoints.",
+            "Anna prefers one commit per PR.",
+            "Add the handler, and since Jean-Luc insists on type hints, annotate it.",
+            "Marta Kowalska said no force pushes on shared branches.",
+            "Priya expects every endpoint to have an OpenAPI entry.",
+            "Tomas from the platform team wants logs as JSON.",
+            "Marta and Oleg want the migrations squashed before a release.",
+            "Sven would prefer tabs in the Makefiles.",
+            "Dmitri doesn't want lodash in new code.",
+            "Chen said to use the staging bucket for uploads.",
+            "Fix the header. Also Ines says we always sort imports.",
+            "Seo-yeon said that all user-facing strings must go through the i18n function.",
+            "Could you bump the lint config? D'Arcy prefers 100 columns.",
+            "Add a retry, and note that Santiago asked for exponential backoff, not fixed delays.",
+            "Quick one: add a docstring. Per Aurelio, docstrings are Google style.",
+            "Implement the limiter. Ximena's requirement is a limit per API key.",
+            "Pavel said security patches go to the release branch first.",
+            "lucia wants the config in YAML, not JSON. Convert settings.json.",
+            "marta asked us to keep handlers thin",
+        ):
+            self.assertTrue(nudge.reads_like_a_decision(message), message)
+            self.assertTrue(nudge.names_a_wish(message), message)
+
+    def test_the_line_for_a_named_person_says_to_record_who(self):
+        with tempfile.TemporaryDirectory() as root:
+            said = nudge.line("Marta wants handlers to return plain dicts, not Response objects. Add a /health handler.", root, {})
+            self.assertEqual(said, nudge.RECORD + nudge.NAMED)
+            self.assertIn("It passes on what a named person wants", said)
+            self.assertIn("with that person as `--who`", said)
+            self.assertEqual(nudge.line("From now on, use pnpm.", root, {}), nudge.RECORD)
+
+    def test_a_tool_a_pronoun_or_a_question_about_a_person_does_not(self):
+        for message in (
+            "Python wants an indented block here.",
+            "It wants a string, not bytes.",
+            "Jest says 3 tests failed.",
+            "The API expects a JSON body.",
+            "Linter wants a trailing comma.",
+            "linter wants a trailing comma",
+            "TypeScript wants an explicit type here.",
+            "Docker says the port is taken.",
+            "This expects a list.",
+            "She said it works now.",
+            "eslint wants me to add a semicolon",
+            "the linter wants us to rename it",
+            "Git says the branch has diverged.",
+            "Nobody wants that popup, remove it.",
+            "Users expect the button to be on the right.",
+            "Tomas says the login page is down, can you check the logs?",  # news about the task, not a rule
+            "Ask Marta whether the fix is live.",
+            "Anna's branch is behind main, rebase mine on it.",
+            "Does Oleg want this as one PR or two?",
+            "If Priya wants the old layout back, how much work is that?",
+            "Is it true that Wojciech insists on Python 3.12? Which of our files would break?",
+            "Per Jira, the ticket is closed.",
+        ):
+            self.assertFalse(nudge.reads_like_a_decision(message), message)
 
     def test_an_order_about_the_task_at_hand_does_not(self):
         for message in (
