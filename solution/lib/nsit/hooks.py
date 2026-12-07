@@ -17,7 +17,11 @@ def main(argv: Sequence[str]) -> int:
 
         return session_start.run(_stdin(), os.environ, sys.stdout)
     if name == "pre-tool-use":
-        from . import approve
+        from . import pre_tool_use
 
-        return approve.run(_stdin(), os.environ, sys.stdout)
+        return pre_tool_use.run(_stdin(), os.environ, sys.stdout)
+    if name == "user-prompt-submit":
+        from . import user_prompt
+
+        return user_prompt.run(_stdin(), os.environ, sys.stdout)
     return 0  # a hook this version does not know: do nothing, let the session go on

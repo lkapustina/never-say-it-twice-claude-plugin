@@ -1,0 +1,165 @@
+"""What a session has already been given, so that an entry comes up once and not at every call.
+
+Two small files per session, kept outside the project and outside the memory folder: in the
+plugin's own data folder (CLAUDE_PLUGIN_DATA) when Claude Code names one, otherwise in a folder
+of the user's own under the system's temporary folder. Both hold entry ids, one per line, and
+nothing else: `<session>.ids` has every entry given so far, `<session>.last` the ones given
+most recently. Files of sessions long gone are removed when a session starts.
+"""
+import os
+import re
+import stat
+import tempfile
+import time
+from typing import Iterable, List, Optional, Set
+
+from .store import ID_RE, STORE_DIR
+
+FOLDER = "sessions"
+ENDING = ".ids"
+LATEST = ".last"
+KEEP_SECONDS = 14 * 24 * 3600
+# Calls that Claude sends in one go are checked within moments of each other, before Claude has
+# read the answer to any of them. An entry given less than this long ago has not been read yet.
+# Kept well under the time Claude needs to answer (a second or more), so that a call Claude
+# makes again after reading the entry is never taken for one of those.
+MOMENT_SECONDS = 0.5
+_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _mine(path: str) -> bool:
+    """Make sure `path` is a real folder of this user that nobody else can write to."""
+    try:
+        if not os.path.isdir(path):
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        found = os.lstat(path)
+        if not stat.S_ISDIR(found.st_mode):
+            return False
+        if hasattr(os, "getuid"):
+            if found.st_uid != os.getuid():
+                return False
+            if found.st_mode & 0o022:
+                os.chmod(path, 0o700)
+    except OSError:
+        return False
+    return os.access(path, os.W_OK | os.X_OK)
+
+
+def folder(env: dict) -> Optional[str]:
+    """The folder that holds the session files, made if need be. None when there is no safe place."""
+    places = []  # type: List[str]
+    data = env.get("CLAUDE_PLUGIN_DATA")
+    if data and os.path.isabs(data):
+        places.append(data)
+    user = str(os.getuid()) if hasattr(os, "getuid") else _UNSAFE.sub("_", env.get("USERNAME") or env.get("USER") or "user")
+    places.append(os.path.join(env.get("TMPDIR") or tempfile.gettempdir(), "never-say-it-twice-" + user))
+    for place in places:
+        if STORE_DIR in os.path.normpath(place).split(os.sep):
+            continue  # never inside a project's memory
+        if _mine(place) and _mine(os.path.join(place, FOLDER)):
+            return os.path.join(place, FOLDER)
+    return None
+
+
+def _name(text: object) -> str:
+    return _UNSAFE.sub("_", text if isinstance(text, str) else "")[:80]
+
+
+class Shown(object):
+    """The ids of the entries already given in one session (or to one subagent of it)."""
+
+    def __init__(self, env: dict, session_id: object, agent_id: object = "") -> None:
+        self.path = None  # type: Optional[str]
+        session, agent = _name(session_id), _name(agent_id)
+        where = folder(env) if session else None
+        if where:
+            self.path = os.path.join(where, session + ("." + agent if agent else "") + ENDING)
+
+    @property
+    def usable(self) -> bool:
+        return self.path is not None
+
+    @property
+    def _latest(self) -> str:
+        return (self.path or "")[: -len(ENDING)] + LATEST
+
+    @staticmethod
+    def _read(path: str) -> Set[str]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return set(line.strip() for line in handle if ID_RE.match(line.strip()))
+        except OSError:
+            return set()
+
+    @staticmethod
+    def _write(path: str, ids: Iterable[str], how: int) -> bool:
+        text = "".join(entry_id + "\n" for entry_id in ids)
+        try:
+            handle = os.open(path, os.O_WRONLY | os.O_CREAT | how | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(text)
+        except OSError:
+            return False
+        return True
+
+    def ids(self) -> Set[str]:
+        """Every entry given in this session so far."""
+        return self._read(self.path) if self.path else set()
+
+    def just_given(self, now: Optional[float] = None) -> Set[str]:
+        """The entries given only a moment ago: Claude has not read them yet."""
+        if self.path is None:
+            return set()
+        try:
+            age = (time.time() if now is None else now) - os.lstat(self._latest).st_mtime
+        except OSError:
+            return set()
+        return self._read(self._latest) if age < MOMENT_SECONDS else set()
+
+    def add(self, ids: Iterable[str]) -> bool:
+        """Note these ids as given. False when that could not be written down."""
+        if self.path is None:
+            return False
+        new = [entry_id for entry_id in ids if ID_RE.match(entry_id)]
+        moment = sorted(self.just_given() | set(new))
+        if not self._write(self.path, new, os.O_APPEND):
+            return False
+        self._write(self._latest, moment, os.O_TRUNC)
+        return True
+
+
+def forget(env: dict, session_id: object) -> None:
+    """Start the session's list again: after a compaction or /clear nothing given before is in front of Claude."""
+    session = _name(session_id)
+    where = folder(env) if session else None
+    if not where:
+        return
+    try:
+        names = os.listdir(where)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith(session + ".") and name.endswith((ENDING, LATEST)):
+            try:
+                os.unlink(os.path.join(where, name))
+            except OSError:
+                pass
+
+
+def sweep(env: dict, now: Optional[float] = None) -> None:
+    """Remove the files of sessions that ended long ago."""
+    where = folder(env)
+    if not where:
+        return
+    limit = (time.time() if now is None else now) - KEEP_SECONDS
+    try:
+        names = os.listdir(where)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(where, name)
+        try:
+            if name.endswith((ENDING, LATEST)) and os.lstat(path).st_mtime < limit:
+                os.unlink(path)
+        except OSError:
+            pass

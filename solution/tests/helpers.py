@@ -4,6 +4,7 @@
 """
 import contextlib
 import io
+import json
 import os
 import shutil
 import sys
@@ -73,3 +74,74 @@ class ProjectCase(unittest.TestCase):
             return sorted(os.listdir(self.store.dir))
         except OSError:
             return []
+
+
+class HookCase(ProjectCase):
+    """A project plus what Claude Code gives a hook: its JSON input and a data folder for the plugin."""
+
+    def setUp(self):
+        ProjectCase.setUp(self)
+        self.data = tempfile.mkdtemp(prefix="nsit-data-")
+        self.addCleanup(shutil.rmtree, self.data, True)
+        self.hook_env = {"CLAUDE_PROJECT_DIR": self.root, "CLAUDE_PLUGIN_DATA": self.data, "PATH": ""}
+        self.session = "0a1b2c3d-session-1"
+        self.same_turn = False
+
+    def call(self, event, **fields):
+        given = {"session_id": self.session, "cwd": self.root, "permission_mode": "default", "hook_event_name": event}
+        given.update(fields)
+        return json.dumps(given)
+
+    def later(self):
+        """Let time pass: what was given a moment ago has been read by now."""
+        folder = os.path.join(self.data, "sessions")
+        for name in os.listdir(folder) if os.path.isdir(folder) else []:
+            if name.endswith(".last"):
+                os.utime(os.path.join(folder, name), (1, 1))
+
+    def _answer(self, run, stdin, event):
+        """What the hook answered, without the event name. An empty dict when it printed nothing."""
+        out = io.StringIO()
+        self.assertEqual(run(stdin, self.hook_env, out), 0)
+        if not self.same_turn:
+            self.later()  # each call is its own turn, unless a test says otherwise
+        if not out.getvalue():
+            return {}
+        answer = json.loads(out.getvalue())["hookSpecificOutput"]
+        self.assertEqual(answer.pop("hookEventName"), event)
+        return answer
+
+    def before(self, tool, **tool_input):
+        """Run the PreToolUse hook for one tool call."""
+        from nsit import pre_tool_use
+
+        extra = {"agent_id": tool_input.pop("agent_id")} if "agent_id" in tool_input else {}
+        stdin = self.call("PreToolUse", tool_name=tool, tool_input=tool_input, tool_use_id="toolu_01", **extra)
+        return self._answer(pre_tool_use.run, stdin, "PreToolUse")
+
+    def says(self, prompt):
+        """Run the UserPromptSubmit hook for one message. Returns the text added for Claude, or ''."""
+        from nsit import user_prompt
+
+        return self._answer(user_prompt.run, self.call("UserPromptSubmit", prompt=prompt), "UserPromptSubmit").get("additionalContext", "")
+
+    def starts(self, source="startup"):
+        """Run the SessionStart hook. Returns the index."""
+        from nsit import session_start
+
+        out = io.StringIO()
+        self.assertEqual(session_start.run(self.call("SessionStart", source=source), self.hook_env, out), 0)
+        return out.getvalue()
+
+    def path(self, relative):
+        return os.path.join(self.root, relative)
+
+    def given_ids(self):
+        """The ids noted as given, per session file."""
+        folder = os.path.join(self.data, "sessions")
+        found = {}
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            if name.endswith(".ids"):
+                with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                    found[name] = handle.read()
+        return found

@@ -3,13 +3,12 @@
 Claude Code adds what a SessionStart hook prints to Claude's context. It caps that text at
 10,000 characters, so the index stays under BUDGET and says how many entries it left out.
 """
-import json
 import os
 import shlex
 from typing import List, Tuple
 
-from . import secretscan
-from .store import ENTRIES_DIR, STORE_DIR, Entry, Store, find_root
+from . import hookio, secretscan, shown
+from .store import ENTRIES_DIR, STORE_DIR, Entry, Store
 
 BUDGET = 9000
 SKILL = "never-say-it-twice:remember"
@@ -20,7 +19,10 @@ INTRO = (
     "Follow them. If one no longer fits the code, or its \"Until\" has already happened, tell the person and end it."
 )
 EMPTY = "Nothing is stored for this project yet."
-SCOPED = "Each of these applies only to the paths, commands or kind of work in its brackets. Leave it out of other work."
+SCOPED = (
+    "Each of these applies only to the paths, commands or kind of work in its brackets. Leave it out of other work. "
+    "You are given the entry again the first time you touch what it is about."
+)
 KEEPING = (
     "## Keeping the memory\n"
     "When the person decides or agrees something, states a rule or a habit, sets a temporary restriction, or corrects "
@@ -105,19 +107,22 @@ def _pass_on_root(env: dict, root: str) -> None:
         pass
 
 
-def run(stdin_text: str, env: dict, out) -> int:
+def _start_again(call: dict, env: dict) -> None:
+    """After a compaction or /clear nothing given earlier is in front of Claude: scoped entries may come up again."""
     try:
-        given = json.loads(stdin_text) if stdin_text.strip() else {}
-    except ValueError:
-        given = {}
-    cwd = given.get("cwd") if isinstance(given, dict) else None
-    start = env.get("CLAUDE_PROJECT_DIR") or cwd
-    if not isinstance(start, str) or not os.path.isdir(start):
-        start = os.getcwd()
-    root = find_root(start)
+        if call.get("source") in ("startup", "clear", "compact"):
+            shown.forget(env, call.get("session_id"))
+        shown.sweep(env)
+    except Exception:
+        pass
+
+
+def run(stdin_text: str, env: dict, out) -> int:
+    given = hookio.given(stdin_text)
+    root = hookio.project_root(given, env)
     entries, unreadable = Store(root).load()
     known = secretscan.project_secrets(root, env)
-    shown = []  # type: List[Entry]
+    listed = []  # type: List[Entry]
     withheld = []  # type: List[Tuple[str, List[str]]]
     for entry in entries:
         if entry.status != "active":
@@ -126,7 +131,8 @@ def run(stdin_text: str, env: dict, out) -> int:
         if kinds:
             withheld.append((entry.id, kinds))
         else:
-            shown.append(entry)
-    out.write(render(shown, unreadable, withheld) + "\n")
+            listed.append(entry)
+    out.write(render(listed, unreadable, withheld) + "\n")
     _pass_on_root(env, root)
+    _start_again(given, env)
     return 0

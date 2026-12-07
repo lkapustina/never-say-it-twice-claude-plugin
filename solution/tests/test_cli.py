@@ -208,8 +208,27 @@ class SecretTest(ProjectCase):
             self.assertIn("word that part another way", err)
         self.assertEqual(self.files(), [])
 
+    def test_other_ways_of_saying_a_password_are_refused(self):
+        for rule, value in (
+            ("Set the admin password to swordfish on the demo box.", "swordfish"),
+            ("The demo password should be swordfish.", "swordfish"),
+            ("Use the password swordfish for the demo box.", "swordfish"),
+            ("Log in as admin with password swordfish.", "swordfish"),
+            ("The demo box pw is opensesame.", "opensesame"),
+            ("Password (staging) - swordfish", "swordfish"),
+            ("The staging login is admin:Tr0ub4dor.", "Tr0ub4dor"),
+        ):
+            err = self.refused("add", "--rule", rule, "--why", WHY, "--everywhere")
+            self.assertNotIn(value, err, rule)
+            self.assertIn("reads as the password itself", err, rule)
+        self.assertEqual(self.files(), [])
+
     def test_saying_where_a_secret_lives_is_kept(self):
         self.assertEqual(self.add("The admin token is ADMIN_TOKEN in .env."), "admin-token-admin-token-env")
+
+    def test_an_ordinary_sentence_about_passwords_is_kept(self):
+        self.assertEqual(self.add("The password reset link expires after one hour."), "password-reset-link-expires-after-one")
+        self.assertEqual(self.add("Reset the demo password to a temporary one after each workshop."), "reset-demo-password-temporary-one-after")
 
     def test_update_supersede_and_retire_refuse_secrets_too(self):
         first = self.add("Deploy with the CI token.")

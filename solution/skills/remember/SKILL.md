@@ -52,11 +52,14 @@ nsit add --rule 'Leave the pricing page alone.' \
 - `--rule`: the instruction in one sentence, worded as you would want to be told it next session. At most 200 characters.
 - `--why`: the reason, in the person's words where you can. If they gave none and the conversation does not show one, write `not stated`; don't invent a reason. At most 300 characters.
 - Where it applies. Pick the narrowest scope that is true; each of the first three can repeat.
-  - `--path GLOB`: files or folders, such as `'src/billing/**'`
-  - `--command TEXT`: a shell command it is about, such as `'npm test'` or `'git push'`
-  - `--task WORD`: a kind of work, such as `release` or `migration`
+  - `--path GLOB`: files or folders, counted from the top of the project, such as `'src/billing/**'`. A name without a slash, such as `'*.sql'` or `'migrations'`, matches at any depth.
+  - `--command TEXT`: the first words of a shell command it is about, such as `'npm test'` or `'git push'`. `'npm test'` also covers `npm test --watch`, but not `npm run test`: give each form its own `--command`.
+  - `--task WORD`: a kind of work, in the word the person would use when asking for it, such as `release` or `migration`
   - `--everywhere`: only when it holds for all work in the project
+
+  A scoped entry is listed in one line at the start of every session, and given to you again the first time you read or change a matching file, run a matching command, or get a message with the task word. A matching command is held back once, so that you read the rule before it runs: run it again, changed if the rule asks for it.
 - `--until TEXT`: when it stops applying, such as `'the redesign branch is merged'` or `'2026-12-20'`. Always give it for anything temporary, so a one-day remark does not become a permanent rule.
+- `--when YYYY-MM-DD`: the day it was decided. Leave it out only when it is being decided now, in this conversation: it then defaults to today. When the person says it was decided earlier ("yesterday", "last week", "on Monday", "in the March planning"), work that day out from today's date and pass it; never let today's date stand for an earlier decision. For a vague time, pass the nearest day you can work out: seven days back for "last week", the first of the month for "in March".
 - `--who NAME`: who decided or said it. When the person tells you it came from someone else ("Marta decided…", "the client wants…"), pass that name and role: `--who 'Marta, team lead'`. Leave it out only when the person you are talking to decided it themselves; it then defaults to the git user.
 - `--source TEXT`: where it came from: `chat` (the default), `correction`, `failure`, or the file it was moved from.
 

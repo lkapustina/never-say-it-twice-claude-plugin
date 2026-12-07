@@ -1,14 +1,14 @@
 """Lets the plugin's own nsit command run without a permission prompt.
 
-Claude Code runs the PreToolUse hook before every Bash call and hands it the command line.
-The answer here is "allow" only when that line is exactly one nsit command and nothing else:
-no second command, no pipe, no file redirection, and nothing in it that the shell would expand
-or run. Every other call gets no "allow", and Claude Code decides about it as it always does.
+Claude Code runs the PreToolUse hook (pre_tool_use.py) before every Bash call and hands it the
+command line. The answer here is "allow" only when that line is exactly one nsit command and
+nothing else: no second command, no pipe, no file redirection, and nothing in it that the shell
+would expand or run. Every other call gets no "allow", and Claude Code decides about it as it
+always does.
 
 "allow" only skips the prompt. The person's own deny and ask rules still apply, and in plan
 mode Claude Code ignores it for a command that writes.
 """
-import json
 import os
 import re
 from typing import Dict, List, Optional
@@ -134,18 +134,3 @@ def decide(command: str, cwd: str, env: Dict[str, str], ours: str = OUR_NSIT) ->
         return None  # --root points nsit at another folder: that is for the person to agree to
     return {"permissionDecision": "allow", "permissionDecisionReason": REASON}
 
-
-def run(stdin_text: str, env: Dict[str, str], out) -> int:
-    """The PreToolUse hook. Prints its answer as the JSON object Claude Code expects, or nothing."""
-    try:
-        call = json.loads(stdin_text)
-        command = call["tool_input"]["command"]
-        if call.get("tool_name") != "Bash" or not isinstance(command, str):
-            return 0
-        answer = decide(command, str(call.get("cwd") or os.getcwd()), env)
-    except Exception:  # whatever went wrong here, the call goes on as if this hook were not there
-        return 0
-    if answer:
-        answer["hookEventName"] = "PreToolUse"
-        out.write(json.dumps({"hookSpecificOutput": answer}) + "\n")
-    return 0

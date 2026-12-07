@@ -63,6 +63,25 @@ class ShapesTest(unittest.TestCase):
         ("pwd: swordfish", "swordfish"),
         ("AUTH_PASSWORD=hunter", "hunter"),
         ("PASSWORD=HUNTER", "HUNTER"),
+        # Other ways of saying it.
+        ("Set the admin password to swordfish on the demo box.", "swordfish"),
+        ("The demo password should be swordfish.", "swordfish"),
+        ("Use the password swordfish for the demo box.", "swordfish"),
+        ("Log in as admin with password swordfish.", "swordfish"),
+        ("The demo box pw is opensesame.", "opensesame"),
+        ("Password (staging) - swordfish", "swordfish"),
+        ("The staging login is admin:Tr0ub4dor.", "Tr0ub4dor"),
+        ("The demo password must be opensesame for the workshop.", "opensesame"),
+        ("The password has to be swordfish.", "swordfish"),
+        ("Change the demo password back to swordfish after the workshop.", "swordfish"),
+        ("The admin password defaults to swordfish.", "swordfish"),
+        ("password \u2014 swordfish", "swordfish"),
+        ("Basic auth admin:swordfish on staging.", "swordfish"),
+        ("Credentials for the demo box are admin:swordfish.", "swordfish"),
+        ("Log in with pw swordfish.", "swordfish"),
+        ("The passcode will be opensesame.", "opensesame"),
+        ("Rotate the deploy token to opensesame.", "opensesame"),
+        ("Enter the passphrase swordfish when the script asks.", "swordfish"),
     ]
 
     def test_a_password_said_in_a_sentence_is_found(self):
@@ -76,6 +95,10 @@ class ShapesTest(unittest.TestCase):
     def test_a_very_long_word_does_not_stall_the_scan(self):
         # An entry file may be up to 64 KB; the scan runs at every session start.
         for text in ("a" * 60000, "aB3-" * 15000, "a." * 30000, "password is the " * 3750):
+            started = time.time()
+            secretscan.scan(text)
+            self.assertLess(time.time() - started, 2.0, text[:8])
+        for text in ("set the password " * 3500, "login a:" * 7000, "password (" * 6000, "password swordfis " * 3500):
             started = time.time()
             secretscan.scan(text)
             self.assertLess(time.time() - started, 2.0, text[:8])
@@ -127,6 +150,43 @@ class NoFalseAlarmTest(unittest.TestCase):
         "id: migrate-to-oauth2-before-q3-release-and-drop-legacy-login",
         "Use NODE_OPTIONS=--max-old-space-size=4096 for the build.",
         "test_should_return_404_when_user_is_missing_from_the_tenant is flaky; retry once.",
+        # Sentences about passwords, tokens and logins that hold none.
+        "The password reset link expires after one hour.",
+        "Password reset emails go through Postmark.",
+        "Never log the password or the token.",
+        "Hash the password with argon2id before saving it.",
+        "The password field must have autocomplete=new-password.",
+        "Reset the password to a temporary one and tell the user.",
+        "Change the default password to something only ops knows.",
+        "The password must be at least 12 characters long.",
+        "The password should never be logged.",
+        "A password manager is required for all shared logins.",
+        "Set the session token TTL to 3600 seconds.",
+        "Set the token to expire after one hour.",
+        "Rotate the API key to a new one every quarter.",
+        "Switch the password hashing to argon2id.",
+        "Update the password to match the new policy.",
+        "The staging login is on port 8443 at staging.example.com:8443.",
+        "Log in at http://localhost:3000/admin.",
+        "Credentials live in 1Password under staging:db.",
+        "The account uses role arn:aws:iam::123456789012:role/deploy.",
+        "Log in as admin with the password from 1Password.",
+        "Passwords - never in the repo.",
+        "The pw is in the vault.",
+        "Password (staging) - see the vault.",
+        "The demo password should be changed after the workshop.",
+        "The admin password must be unique per environment.",
+        "Never send the password to Slack.",
+        "Do not write the token to disk.",
+        "The password check lives in src/auth/verify.ts.",
+        "The login page is src/pages/Login.tsx:42.",
+        "The password typed by the user is never echoed.",
+        "The password input has type=password and no placeholder.",
+        "Users log in with email and password only.",
+        "Never commit the password anywhere in the repo.",
+        "The private key is ~/.ssh/deploy_ed25519.",
+        "The password is bcrypt-hashed before it is stored.",
+        "Set the admin password to the value of ADMIN_PASSWORD in .env.",
     ]
 
     def test_ordinary_rules_pass(self):

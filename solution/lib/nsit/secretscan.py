@@ -2,7 +2,7 @@
 
 Every text the write command is about to keep goes through scan(). It looks for
   - the shapes of well-known keys and tokens,
-  - a value written next to a secret's name: `password=...`, "the password is ...",
+  - a value written next to a secret's name: `password=...`, "the password is ...", "login admin:...",
   - long random-looking strings,
   - the actual values in the project's own .env files and in the environment.
 A finding names the kind of secret and never repeats its value.
@@ -38,12 +38,18 @@ _SHAPES = [
 _SHAPES = [(kind, re.compile(pattern)) for kind, pattern in _SHAPES]
 
 # A secret word with a value written next to it:
-#   `password = hunter2`, `API_KEY: abc123`, `the token is abc123`, `the password for the demo box is swordfish`
+#   `password = hunter2`, `API_KEY: abc123`, `the token is abc123`, `the password for the demo box is swordfish`,
+#   `the password should be swordfish`, `Password (staging) - swordfish`, `the pw is opensesame`
+_PASSWORD_WORD = r"passw(?:or)?d|passwd|pwd|passphrase|passcode|(?<![A-Za-z])pw"
+_SECRET_WORD = _PASSWORD_WORD + r"|secret(?:[ _-]?key)?|token|api[ _-]?key|access[ _-]?key|private[ _-]?key"
 _ASSIGNED = re.compile(
-    r"(?i)(?P<name>(?:passw(?:or)?d|passwd|pwd|passphrase|passcode|secret(?:[ _-]?key)?|token|api[ _-]?key"
-    r"|access[ _-]?key|private[ _-]?key|credentials?|creds|auth)(?:s|[_0-9][A-Za-z0-9_]*)?)"
+    r"(?i)(?P<name>(?:" + _SECRET_WORD + r"|credentials?|creds|auth)(?:s|[_0-9][A-Za-z0-9_]*)?)"
+    r"(?:\s*\([^()\n]{1,40}\))?"
     r"(?:\s+(?:for|to|on|of)(?:\s+(?!(?:because|and|but|or|so|if|when|while|since|that|which|then)\b)[\w'/-]+){1,4}?)?"
-    r"(?P<separator>\s*(?:=>?|->|:)\s*|\s+(?:is|are|was|were)\s+)"
+    r"(?:\s*\([^()\n]{1,40}\))?"
+    r"(?P<separator>\s*(?:=>?|->|:)\s*|\s+[-–—]{1,2}\s+"
+    r"|\s+(?:(?:should|must|will|would|shall|can|could|may|might|has|have|had|needs?|ought)\s+(?:to\s+)?(?:(?:now|always|still|also)\s+)?)?"
+    r"(?:is|are|was|were|be|been|becomes?|became|remains?|stays?|equals?|defaults?\s+to|defaulted\s+to)\s+)"
     r"(?:(?:now|still|just|currently|simply|actually|always|set\s+to|equal\s+to|called)\s+)*"
     r"[\"'`]?(?P<value>[^\s\"'`,;)]+)"
 )
@@ -54,10 +60,23 @@ _NAMED_AFTER = re.compile(
     r"(?i)(?<![^\s\"'`,;(])[\"'`]?(?P<value>[^\s\"'`,;(]+)[\"'`]?(?P<rest>\s+as\s+(?:the|a|an|its|his|her|their|our|your|my)\s+"
     r"(?:[\w-]+\s+){0,2}?(?:passw(?:or)?d|passphrase|passcode))\b"
 )
+# `set the admin password to swordfish`
+_SET_TO = re.compile(
+    r"(?i)\b(?:set|sets|setting|change[sd]?|changing|reset|resets|resetting|update[sd]?|updating|rotate[sd]?|rotating"
+    r"|switch(?:ed|es)?|moved?)\b[^.!?\n]{0,60}?"
+    r"(?P<name>(?:" + _SECRET_WORD + r")s?)\s+(?:back\s+)?to\s+(?:be\s+)?[\"'`]?(?P<value>[^\s\"'`,;)]+)"
+)
+# `use the password swordfish`, `log in with password swordfish`: the value right after the word
+_BARE = re.compile(r"(?i)(?<![\w-])(?P<name>passw(?:or)?d|passwd|pwd|pw|passphrase|passcode)\s+(?P<value>[^\s\"'`,;:()\[\]{}<>=]+)")
+# `the staging login is admin:Tr0ub4dor`: a name and a password in one word
+_LOGIN_PAIR = re.compile(
+    r"(?i)\b(?P<name>log[ -]?ins?|logons?|sign[ -]?ins?|credentials?|creds|accounts?|basic[ -]auth|user(?:name)?\s*(?:and|/|&)\s*pass(?:word)?)\b"
+    r"[^.!?\n]{0,40}?(?<![\w/.:@-])[A-Za-z0-9][\w.@+-]{1,39}:(?P<value>[^\s\"'`,;:/)]{4,})"
+)
 # The words that say the value next to them is the secret itself. `auth` alone is not one:
 # "auth is cookie-based" is ordinary talk.
-_SAYS_SECRET = re.compile(r"(?i)pass|pwd|secret|token|key|cred")
-_SAYS_PASSWORD = re.compile(r"(?i)pass|pwd")
+_SAYS_SECRET = re.compile(r"(?i)pass|pwd|^pw|secret|token|key|cred")
+_SAYS_PASSWORD = re.compile(r"(?i)pass|pwd|^pw")
 _NOT_A_VALUE = frozenset(
     """
     true false yes no on off none null nil undefined required optional missing unset empty enabled
@@ -85,6 +104,38 @@ _ORDINARY = frozenset(
     minimum maximum value string variable opaque different
     per-environment per-user per-tenant per-project read-only short-lived long-lived case-sensitive
     auto-generated one-time single-use n/a
+    about up out over something anything nothing everything someone anyone whichever
+    changed updated replaced removed deleted cleared reset disabled enabled leaked compromised lost forgotten
+    strong weak long longer short shorter unique random secure insecure complex simple wrong incorrect right
+    safe unsafe known unknown same identical temporary permanent blank sensitive confidential personal
+    individual plain plaintext cleartext alphanumeric numeric public private
+    rotate store keep put load find change update request generate create share send expire match meet
+    follow include contain have three four five seven eight nine eleven twelve sixteen twenty
+    """.split()
+)
+# What ordinarily comes right after the word "password" when no value is meant: "password reset",
+# "password manager", "password must". Any other word there is taken for the password itself.
+_AFTER_PASSWORD = frozenset(
+    """
+    reset resets manager managers policy policies hash hashes hashing field fields form forms input inputs
+    prompt prompts rotation change changes check checks validation validator strength length rules rule
+    requirements requirement complexity expiry expiration history recovery reuse storage store file files
+    table column columns auth authentication login logins protection generator generation vault entry
+    entries attempt attempts leak leaks breach breaches dump list lists database security hygiene sharing
+    sync screen page pages dialog flow flows link links email emails mail token tokens update updates
+    confirmation mismatch error errors test tests variable value values string strings parameter param
+    argument option flag setting settings config lookup verification comparison encryption salt salts
+    cracking guessing spraying stuffing grant grants type types label placeholder mask masking toggle
+    visibility meter hint hints help text schema migration endpoint route handler handling logic code
+    module component view controller service helper function method class library plugin feature features
+    support step steps work task issue ticket question questions docs documentation guide section note notes
+    must should shall will would could might cannot can't won't shouldn't mustn't doesn't don't didn't
+    isn't aren't wasn't weren't have having does been being gets goes comes come lives stays works fails
+    exists expires rotates needs need contains starts ends matches appears uses belongs
+    again anywhere anymore before after during until unless because although though while since once twice
+    everywhere somewhere nowhere directly manually automatically itself themselves between among against
+    across along around behind beyond toward towards upon down back away together alone apart instead
+    rather even ever else very much more most less least enough quite such either neither whether whose
     """.split()
 )
 
@@ -163,12 +214,17 @@ def _placeholder(value: str) -> bool:
     return bool(re.search(r"(?:PASSWORD|PASSWD|PWD|TOKEN|SECRET|APIKEY|SECRETKEY|ACCESSKEY|PRIVATEKEY)$", value))
 
 
+def _a_file(value: str) -> bool:
+    return value.startswith(("~/", "./", "../")) or re.match(r"^/[^/]+/", value) is not None
+
+
 def _reads_as_value(value: str) -> bool:
     """Whether the word next to "the password is" can be the password itself."""
-    if _placeholder(value) or value.lower() in _ORDINARY or len(value) < 4:
+    lower = value.lower()
+    if _placeholder(value) or lower in _ORDINARY or len(value) < 4 or _a_file(value):
         return False
-    if value.startswith(("~/", "./", "../")) or re.match(r"^/[^/]+/", value):
-        return False  # a file
+    if "-" in lower and lower.rsplit("-", 1)[1] in _ORDINARY:
+        return False  # "bcrypt-hashed", "vault-managed"
     return not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://[^@]+$", value)  # an address with no password in it
 
 
@@ -181,8 +237,8 @@ def _assigned(text: str) -> List[str]:
     for match in _ASSIGNED.finditer(text):
         name, separator = match.group("name"), match.group("separator").strip()
         value = match.group("value").rstrip(".!?:")
-        if _placeholder(value):
-            continue
+        if _placeholder(value) or (separator != "=" and _a_file(value)):
+            continue  # a pointer to the value, or the file it is in
         kind = "password" if _SAYS_PASSWORD.search(name) else "secret"
         digit = any(char.isdigit() for char in value)
         if separator == "=":
@@ -207,6 +263,18 @@ def _assigned(text: str) -> List[str]:
     for match in _NAMED_AFTER.finditer(text):
         if _reads_as_value(match.group("value")):
             return [_pointed_out("password", 'before "%s"' % " ".join(match.group("rest").split()))]
+    for match in _SET_TO.finditer(text):
+        if _reads_as_value(match.group("value").rstrip(".!?:")):
+            kind = "password" if _SAYS_PASSWORD.search(match.group("name")) else "secret"
+            return [_pointed_out(kind, 'after "%s to"' % match.group("name"))]
+    for match in _BARE.finditer(text):
+        value = match.group("value").rstrip(".!?")
+        if value.lower() not in _AFTER_PASSWORD and _reads_as_value(value):
+            return [_pointed_out("password", 'right after "%s"' % match.group("name"))]
+    for match in _LOGIN_PAIR.finditer(text):
+        value = match.group("value").rstrip(".!?")
+        if not value.isdigit() and _reads_as_value(value):
+            return ['the name:password pair after "%s", whose second half reads as the password itself' % match.group("name")]
     return []
 
 
@@ -245,8 +313,8 @@ def _worth_guarding(name: str, value: str) -> bool:
         return False
     if value.startswith(("${", "$(", "<", "{{")) or re.match(r"^\$[A-Za-z_]\w*$", value):
         return False
-    if value.startswith(("./", "../", "~/")) or re.match(r"^/[^/]+/", value):
-        return False  # a file
+    if _a_file(value):
+        return False
     if _names_the_secret(name):
         return True  # DB_PASSWORD=hunter: short and plain, and still the password
     if value.isdigit() and len(value) < 8:

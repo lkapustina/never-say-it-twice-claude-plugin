@@ -1,5 +1,5 @@
 {
-  "description": "never-say-it-twice: shows the project's memory to Claude when a session starts, and lets the plugin's own nsit command run without a permission prompt",
+  "description": "never-say-it-twice: shows the project's memory to Claude when a session starts, brings an entry up when Claude touches what it is about, reminds Claude to record a decision, and lets the plugin's own nsit command run without a permission prompt",
   "hooks": {
     "SessionStart": [
       {
@@ -12,9 +12,20 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" user-prompt-submit",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Read|Edit|Write|NotebookEdit|Grep|Glob",
         "hooks": [
           {
             "type": "command",

@@ -36,7 +36,10 @@ class Python38Test(unittest.TestCase):
                         self.assertFalse(isinstance(note, ast.BinOp), where + ": use typing.Optional, not X | None")
 
     def test_only_the_standard_library_is_imported(self):
-        allowed = {"argparse", "datetime", "json", "math", "os", "re", "shlex", "subprocess", "sys", "tempfile", "typing", "unicodedata", "nsit"}
+        allowed = {
+            "argparse", "datetime", "fnmatch", "json", "math", "os", "re", "shlex", "stat", "subprocess", "sys", "tempfile", "time",
+            "typing", "unicodedata", "nsit",
+        }
         for path in python_files():
             with open(path, encoding="utf-8") as handle:
                 tree = ast.parse(handle.read())
@@ -64,14 +67,40 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" session-start')
         self.assertNotIn("matcher", group)  # every start: new, resumed, cleared, compacted
 
-    def test_the_approval_hook_runs_before_bash_calls_only(self):
+    def test_one_hook_runs_before_bash_file_and_search_calls(self):
+        from nsit import recall
+
         hooks = json.loads(self.read("hooks", "hooks.json"))
         (group,) = hooks["hooks"]["PreToolUse"]
-        self.assertEqual(group["matcher"], "Bash")  # only letters: an exact tool name, not a pattern
+        # Only letters and "|": a list of exact tool names, not a pattern.
+        self.assertRegex(group["matcher"], r"^[A-Za-z]+(\|[A-Za-z]+)*$")
+        tools = group["matcher"].split("|")
+        self.assertEqual(tools[0], "Bash")
+        self.assertEqual(sorted(tools[1:]), sorted(recall.FILE_TOOLS))
         (handler,) = group["hooks"]
         self.assertEqual(handler["type"], "command")  # no model call decides this
         self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" pre-tool-use')
-        self.assertEqual(sorted(hooks["hooks"]), ["PreToolUse", "SessionStart"])
+
+    def test_one_hook_runs_on_every_message(self):
+        hooks = json.loads(self.read("hooks", "hooks.json"))
+        (group,) = hooks["hooks"]["UserPromptSubmit"]
+        self.assertNotIn("matcher", group)  # this event takes none
+        (handler,) = group["hooks"]
+        self.assertEqual(handler["type"], "command")  # plain pattern matching, no model call
+        self.assertEqual(handler["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh" user-prompt-submit')
+        self.assertEqual(sorted(hooks["hooks"]), ["PreToolUse", "SessionStart", "UserPromptSubmit"])
+
+    def test_no_hook_makes_a_model_or_network_call(self):
+        hooks = json.loads(self.read("hooks", "hooks.json"))
+        for groups in hooks["hooks"].values():
+            for group in groups:
+                for handler in group["hooks"]:
+                    self.assertEqual(handler["type"], "command")
+        for path in python_files():
+            with open(path, encoding="utf-8") as handle:
+                source = handle.read()
+            for name in ("urllib", "http.client", "socket", "requests", "anthropic"):
+                self.assertNotIn("import " + name, source, path)
 
     def test_the_hook_finds_the_command_it_approves(self):
         from nsit import approve

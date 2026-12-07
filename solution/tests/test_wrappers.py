@@ -102,6 +102,44 @@ class WithPythonTest(WrapperCase):
         self.assertEqual(self.sh(RUN, "pre-tool-use", stdin="not json"), (0, "", ""))
         self.assertEqual(self.sh(RUN, "pre-tool-use", stdin=""), (0, "", ""))
 
+    def hook(self, name, **fields):
+        """Run one hook through the wrapper, with a data folder as Claude Code gives a plugin one."""
+        given = {"session_id": "session-1", "cwd": self.project}
+        given.update(fields)
+        env = {"CLAUDE_PROJECT_DIR": self.project, "CLAUDE_PLUGIN_DATA": os.path.join(self.root, "plugin-data")}
+        code, out, err = self.sh(RUN, name, stdin=json.dumps(given), env=env)
+        self.assertEqual((code, err), (0, ""))
+        return json.loads(out)["hookSpecificOutput"] if out else {}
+
+    def test_the_hook_brings_an_entry_up_when_it_applies(self):
+        self.two_entries()
+        code, _out, err = self.sh(NSIT, "add", "--rule", "Validate input with zod.", "--why", WHY, "--path", "src/api/**")
+        self.assertEqual(code, 0, err)
+        file = os.path.join(self.project, "src", "api", "users.ts")
+        read = self.hook("pre-tool-use", hook_event_name="PreToolUse", tool_name="Read", tool_input={"file_path": file})
+        self.assertEqual(sorted(read), ["additionalContext", "hookEventName"])
+        self.assertIn("- [paths: src/api/**] Validate input with zod.", read["additionalContext"])
+        self.assertEqual(self.hook("pre-tool-use", hook_event_name="PreToolUse", tool_name="Read", tool_input={"file_path": file}), {})
+        run = self.hook("pre-tool-use", hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "npm install left-pad"})
+        self.assertEqual(run["permissionDecision"], "deny")
+        self.assertIn("- [commands: npm install] Use pnpm, not npm.", run["permissionDecisionReason"])
+        os.utime(os.path.join(self.root, "plugin-data", "sessions", "session-1.last"), (1, 1))  # a turn later
+        self.assertEqual(self.hook("pre-tool-use", hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "npm install left-pad"}), {})
+        with open(os.path.join(self.root, "plugin-data", "sessions", "session-1.ids")) as handle:
+            self.assertEqual(handle.read(), "validate-input-zod\nuse-pnpm-not-npm\n")
+        # A compaction starts the list again.
+        self.sh(
+            RUN, "session-start", stdin=json.dumps({"session_id": "session-1", "cwd": self.project, "source": "compact"}),
+            env={"CLAUDE_PROJECT_DIR": self.project, "CLAUDE_PLUGIN_DATA": os.path.join(self.root, "plugin-data")},
+        )
+        self.assertIn("additionalContext", self.hook("pre-tool-use", hook_event_name="PreToolUse", tool_name="Read", tool_input={"file_path": file}))
+
+    def test_the_hook_adds_a_line_to_a_message_that_reads_like_a_decision(self):
+        said = self.hook("user-prompt-submit", hook_event_name="UserPromptSubmit", prompt="From now on, use pnpm.")
+        self.assertEqual(said["hookEventName"], "UserPromptSubmit")
+        self.assertIn("record it with the `never-say-it-twice:remember` skill", said["additionalContext"])
+        self.assertEqual(self.hook("user-prompt-submit", hook_event_name="UserPromptSubmit", prompt="Fix the header."), {})
+
     def test_an_unknown_hook_does_nothing(self):
         self.assertEqual(self.sh(RUN, "some-later-hook"), (0, "", ""))
         self.assertEqual(self.sh(RUN), (0, "", ""))
@@ -194,6 +232,8 @@ class WithoutPythonTest(WrapperCase):
         self.assertEqual(self.sh(RUN, "some-later-hook", python=False), (0, "", ""))
         call = json.dumps({"cwd": self.project, "tool_name": "Bash", "tool_input": {"command": "nsit list"}})
         self.assertEqual(self.sh(RUN, "pre-tool-use", python=False, stdin=call), (0, "", ""))
+        said = json.dumps({"cwd": self.project, "session_id": "s", "prompt": "From now on, use pnpm."})
+        self.assertEqual(self.sh(RUN, "user-prompt-submit", python=False, stdin=said), (0, "", ""))
 
 
 @unittest.skipUnless(SHELLS, "needs sh")

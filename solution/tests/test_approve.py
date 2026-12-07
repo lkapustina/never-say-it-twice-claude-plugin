@@ -8,7 +8,7 @@ import unittest
 
 from helpers import SOLUTION, ProjectCase
 
-from nsit import approve
+from nsit import approve, pre_tool_use
 
 OURS = os.path.join(SOLUTION, "bin", "nsit")
 ALLOW = {"permissionDecision": "allow", "permissionDecisionReason": approve.REASON}
@@ -165,7 +165,7 @@ class RunTest(ProjectCase):
     def answer(self, call):
         out = io.StringIO()
         text = call if isinstance(call, str) else json.dumps(call)
-        self.assertEqual(approve.run(text, {"PATH": ""}, out), 0)
+        self.assertEqual(pre_tool_use.run(text, {"PATH": ""}, out), 0)
         return out.getvalue()
 
     def call(self, command, tool="Bash"):
