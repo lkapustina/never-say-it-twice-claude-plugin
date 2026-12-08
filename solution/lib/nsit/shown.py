@@ -11,7 +11,10 @@ when a session starts.
                                      `fails` (a hash per program whose failure was asked about).
                                      `index` (the entries listed in this session's index: a
                                      command an entry of that list applies to is not held back),
-                                     `spoken` (entries a message of the person named).
+                                     `spoken` (entries a message of the person named),
+                                     `saved.<entry id>` (one file per entry this session saved
+                                     itself with `nsit add`, `update` or `supersede`, holding
+                                     that id: the file's time is the time of the save).
   <session>[...].last                the ones given most recently
   <session>[.<agent>].turn           notes about the turn in progress (Turn): its id from Claude
                                      Code, `grant:<entry id>`, `pass:<entry id>`, `wish:<entry id>`,
@@ -225,6 +228,41 @@ class Turn(object):
         if self._lines()[:1] != [self.head]:
             return self.start(tokens)
         return self._write(tokens, os.O_APPEND)
+
+
+SAVED = "saved"
+
+
+def note_saved(env: dict, session_id: object, ids: Iterable[str]) -> bool:
+    """Note that this session has just saved these entries itself. One small file each, so that each keeps its own time."""
+    done = True
+    for entry_id in ids:
+        if ID_RE.match(entry_id):
+            done = Shown(env, session_id, kind=SAVED + "." + entry_id).put([entry_id]) and done
+    return done
+
+
+def saved_lately(env: dict, session_id: object, seconds: float, now: Optional[float] = None) -> Set[str]:
+    """The entries this session saved itself no longer than `seconds` ago."""
+    session = _name(session_id)
+    where = folder(env) if session else None
+    if not where:
+        return set()
+    start, limit = session + "." + SAVED + ".", (time.time() if now is None else now) - seconds
+    found = set()  # type: Set[str]
+    try:
+        names = os.listdir(where)
+    except OSError:
+        return found
+    for name in names:
+        entry_id = name[len(start):-len(ENDING)]
+        if name.startswith(start) and name.endswith(ENDING) and ID_RE.match(entry_id):
+            try:
+                if os.lstat(os.path.join(where, name)).st_mtime >= limit:
+                    found.add(entry_id)
+            except OSError:
+                pass
+    return found
 
 
 def forget(env: dict, session_id: object) -> None:

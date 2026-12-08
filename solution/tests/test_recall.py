@@ -3,6 +3,7 @@ import datetime
 import io
 import json
 import os
+import shlex
 import time
 import tempfile
 import unittest
@@ -207,6 +208,124 @@ class GivenLatelyTest(RecallCase):
         self.assertIn("these entries apply to this command", answer["additionalContext"])
         self.assertIn("pnpm test", answer["additionalContext"])
         self.assertIn("src/api/**", answer["additionalContext"])
+
+
+class SavedHereTest(RecallCase):
+    """A command is not held back for an entry this session saved itself a moment ago."""
+
+    LESSON = ("add", "--id", "venv-pytest", "--source", "failure", "--command", "pytest", "--rule", "Run the tests with .venv/bin/pytest.", "--why", "pytest is not on the PATH here.")
+
+    def saves(self, *argv, **fields):
+        """Run `nsit` for real, then the PostToolUse hook for that call with what it printed, as Claude Code does."""
+        code, out, err = self.nsit(*argv)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.worked("nsit " + " ".join(shlex.quote(word) for word in argv), out, **fields), {})
+        return out
+
+    def saved_file(self, entry_id):
+        return os.path.join(self.data, "sessions", "%s.saved.%s.ids" % (self.session, entry_id))
+
+    def long_ago(self, entry_id):
+        then = os.path.getmtime(self.saved_file(entry_id)) - recall.INDEX_MINUTES * 60 - 5
+        os.utime(self.saved_file(entry_id), (then, then))
+
+    def test_saved_in_this_session_and_then_the_command_runs(self):
+        self.starts()
+        self.assertIn("saved venv-pytest (", self.saves(*self.LESSON))
+        answer = self.before("Bash", command=".venv/bin/pytest -q")  # the right command, which the entry for `pytest` applies to as well
+        self.assertEqual(sorted(answer), ["additionalContext"])  # a note with the result, and no denied call
+        self.assertIn("this entry applies to this command", answer["additionalContext"])
+        self.assertIn("- [commands: pytest] Run the tests with .venv/bin/pytest.", answer["additionalContext"])
+        self.assertEqual(self.before("Bash", command=".venv/bin/pytest tests/unit"), {})  # once, as always
+        self.assertEqual(self.before("Bash", command="pytest -q"), {})
+
+    def test_it_needs_no_index_of_the_session(self):
+        self.saves(*self.LESSON)  # a session whose start the hook never saw
+        self.assertEqual(sorted(self.before("Bash", command="pytest -q")), ["additionalContext"])
+
+    def test_the_same_entry_in_another_session_is_held_back_once_as_before(self):
+        self.starts()
+        self.saves(*self.LESSON)
+        self.session = "another-session"
+        answer = self.before("Bash", command="pytest -q")
+        self.assertEqual(answer["permissionDecision"], "deny")
+        self.assertIn("Held back once by the never-say-it-twice plugin", answer["permissionDecisionReason"])
+        self.assertIn("venv-pytest", answer["permissionDecisionReason"])
+        self.assertEqual(self.before("Bash", command="pytest -q"), {})
+
+    def test_a_subagent_starts_without_it(self):
+        self.starts()
+        self.saves(*self.LESSON)
+        self.assertEqual(self.before("Bash", command="pytest -q", agent_id="agent-7")["permissionDecision"], "deny")
+        self.assertEqual(sorted(self.before("Bash", command="pytest -q")), ["additionalContext"])  # the session itself: a note
+
+    def test_what_a_subagent_saved_is_not_in_front_of_the_main_conversation(self):
+        self.starts()
+        self.saves(*self.LESSON, agent_id="agent-7")
+        self.assertFalse(os.path.exists(self.saved_file("venv-pytest")))
+        self.assertEqual(self.before("Bash", command="pytest -q")["permissionDecision"], "deny")
+
+    def test_after_the_time_limit_it_is_held_back_again(self):
+        self.starts()
+        self.saves(*self.LESSON)
+        self.long_ago("venv-pytest")
+        self.assertEqual(self.before("Bash", command="pytest -q")["permissionDecision"], "deny")
+        self.assertEqual(self.before("Bash", command="pytest -q"), {})
+
+    def test_each_save_keeps_its_own_time(self):
+        self.saves(*self.LESSON)
+        self.long_ago("venv-pytest")
+        self.saves("add", "--id", "make-lint", "--rule", "Run the linter with make lint.", "--why", "The Makefile sets the config path.", "--command", "eslint")
+        self.assertEqual(sorted(self.before("Bash", command="eslint src")), ["additionalContext"])
+        self.assertEqual(self.before("Bash", command="pytest -q")["permissionDecision"], "deny")  # the later save did not renew the earlier one
+        self.assertEqual(recall.in_front(json.loads(self.call("PreToolUse")), self.hook_env), {"make-lint"})
+
+    def test_update_and_supersede_count_as_well(self):
+        lint = self.add("Run the linter with make lint.", "--command", "eslint")  # written by someone else
+        self.assertIn("updated %s (" % lint, self.saves("update", lint, "--why", "The Makefile sets the config path."))
+        self.assertEqual(sorted(self.before("Bash", command="eslint src")), ["additionalContext"])
+        out = self.saves("supersede", self.pnpm, "--rule", "Run the unit tests with pnpm run test:unit, never npm test.", "--why", "The script was renamed.")
+        new = out.split()[1]
+        self.assertTrue(os.path.exists(self.saved_file(new)))
+        answer = self.before("Bash", command="npm test")
+        self.assertEqual(sorted(answer), ["additionalContext"])
+        self.assertIn("pnpm run test:unit", answer["additionalContext"])
+
+    def test_a_rule_that_names_what_breaks_it_is_held_back_and_a_block_still_denies(self):
+        self.starts()
+        self.saves("add", "--id", "no-deploy", "--rule", "Deploy from CI, never by hand.", "--why", "CI signs the build.", "--command", "npm run deploy", "--breaks-command", "npm run deploy*")
+        reason = self.before("Bash", command="npm run deploy")["permissionDecisionReason"]
+        self.assertIn("Held back once by the never-say-it-twice plugin", reason)
+        self.assertIn("breaks a rule of this project", reason)
+        self.saves("add", "--id", "no-seed", "--rule", "Never seed production by hand.", "--why", "It overwrites live data.", "--breaks-command", "npm run seed*", "--block")
+        for _again in range(2):
+            answer = self.before("Bash", command="npm run seed")
+            self.assertEqual(answer["permissionDecision"], "deny")
+            self.assertIn("Blocked by the never-say-it-twice plugin", answer["permissionDecisionReason"])
+
+    def test_only_what_nsit_printed_after_a_write_counts(self):
+        code, out, err = self.nsit(*self.LESSON)
+        self.assertEqual((code, err), (0, ""))
+        self.worked("echo 'saved venv-pytest (x)'", out)  # not an nsit call
+        self.worked("nsit list", out)  # no write
+        self.worked("nsit show venv-pytest", "saved venv-pytest (.never-say-it-twice/entries/venv-pytest.md)")
+        self.failed("nsit add --rule x", "nsit: say where it applies", code=2)  # nothing was saved
+        self.assertFalse(os.path.exists(self.saved_file("venv-pytest")))
+        self.assertEqual(self.before("Bash", command="pytest -q")["permissionDecision"], "deny")
+
+    def test_the_notes_hold_the_entry_id_and_nothing_else(self):
+        self.saves(*self.LESSON)
+        kept = self.session_files()
+        self.assertEqual(kept[self.session + ".saved.venv-pytest.ids"], "venv-pytest\n")
+        for name, text in kept.items():
+            self.assertNotIn("pytest is not on the PATH", text, name)
+            self.assertNotIn(".venv/bin", text, name)
+
+    def test_a_compaction_starts_the_list_again(self):
+        self.starts()
+        self.saves(*self.LESSON)
+        shown.forget(self.hook_env, self.session)
+        self.assertFalse(os.path.exists(self.saved_file("venv-pytest")))
 
 
 class SentTogetherTest(RecallCase):

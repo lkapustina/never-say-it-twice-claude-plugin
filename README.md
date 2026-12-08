@@ -73,8 +73,8 @@ Three parts: hooks, one skill (`never-say-it-twice:remember`, which tells Claude
 |---|---|---|
 | SessionStart | Ends entries whose day or condition has come. Shows the index of active entries, and under "Needs attention" what is stale, what `CLAUDE.md` repeats, what has not come up for a month, and what could not be loaded. | 125 ms |
 | UserPromptSubmit | Ends entries that are due. Brings up entries for the kind of work the message names. Adds one line when the message reads like a decision or a correction. Notes whether the message asks to lift a block. | 170 ms |
-| PreToolUse (Bash, Read, Edit, Write, NotebookEdit, Grep, Glob) | Lets one plain `nsit` command run. Brings up the entries for this file or command, as a note; a command is held back once only when its entry was not in this session's index in the last 20 minutes. Holds back or denies an action that breaks a rule. | 135 ms |
-| PostToolUse (Bash, Edit, Write, NotebookEdit) | Counts a broken rule once the action has really run. Notes that a program which failed earlier works now. Reads the output of a call whose line hides the exit code (a pipe, `;`, `||`) for signs of a failure. | 135 ms |
+| PreToolUse (Bash, Read, Edit, Write, NotebookEdit, Grep, Glob) | Lets one plain `nsit` command run. Brings up the entries for this file or command, as a note; a command is held back once only when the session could not know its entry: in the last 20 minutes the entry was neither in this session's index nor saved by this session itself. Holds back or denies an action that breaks a rule. | 135 ms |
+| PostToolUse (Bash, Edit, Write, NotebookEdit) | Counts a broken rule once the action has really run. Notes the id of an entry the session has just saved. Notes that a program which failed earlier works now. Reads the output of a call whose line hides the exit code (a pipe, `;`, `||`) for signs of a failure. | 135 ms |
 | PostToolUseFailure (Bash) | When the failure looks like the wrong tool or a missing step, asks Claude to record what works. | 135 ms |
 | Stop | Once per turn, when a command failed and nothing was recorded, asks whether there is a lesson. Not when a file was edited and the command then worked: that was the code. | 95 ms |
 
@@ -125,7 +125,7 @@ Then delete `.never-say-it-twice/` in a project if you no longer want its memory
 python3 -m unittest discover -s solution/tests
 ```
 
-About 530 tests, standard library only. `./check` checks the repository before hand-in.
+About 540 tests, standard library only. `./check` checks the repository before hand-in.
 
 ## How it was built
 

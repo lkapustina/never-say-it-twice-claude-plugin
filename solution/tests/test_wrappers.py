@@ -172,6 +172,19 @@ class WithPythonTest(WrapperCase):
         with open(os.path.join(self.root, "plugin-data", "sessions", "session-1.turn")) as handle:
             self.assertRegex(handle.read(), r"^turn:p-1\nlesson:[0-9a-f]{16}:npm\nfail:[0-9a-f]{16}:make\nran\nasked\n$")
 
+    def test_a_command_for_an_entry_saved_in_this_session_is_not_held_back(self):
+        argv = ["add", "--id", "venv-pytest", "--source", "failure", "--command", "pytest", "--rule", "Run the tests with .venv/bin/pytest.", "--why", "pytest is not on the PATH here."]
+        code, out, err = self.sh(NSIT, *argv)
+        self.assertEqual((code, err), (0, ""))
+        said = self.hook("post-tool-use", hook_event_name="PostToolUse", prompt_id="p-1", tool_name="Bash", tool_input={"command": "nsit " + " ".join("'%s'" % word for word in argv)}, tool_response={"stdout": out, "stderr": "", "interrupted": False})
+        self.assertEqual(said, {})
+        other = self.hook("pre-tool-use", hook_event_name="PreToolUse", session_id="session-2", tool_name="Bash", tool_input={"command": "pytest -q"})
+        self.assertEqual(other["permissionDecision"], "deny")  # another session could not know it
+        here = self.hook("pre-tool-use", hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "pytest -q"})
+        self.assertNotIn("permissionDecision", here)
+        self.assertIn("Run the tests with .venv/bin/pytest.", here["additionalContext"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "plugin-data", "sessions")))[:3], ["session-1.ids", "session-1.last", "session-1.saved.venv-pytest.ids"])
+
     def test_the_hooks_see_a_failure_that_a_pipe_hides(self):
         worked = dict(hook_event_name="PostToolUse", prompt_id="p-2", tool_name="Bash")
         output = {"stdout": "/usr/bin/python: No module named pytest", "stderr": "", "interrupted": False, "isImage": False, "noOutputExpected": False}

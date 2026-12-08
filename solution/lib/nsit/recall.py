@@ -15,10 +15,11 @@ changed or unchanged, and that one goes through.
 
 A hold-back shows in a session's record as a denied call, also when the command already followed
 the rule. So it is kept for when it is needed: a command is not held back for an entry that was
-in this session's index not long ago (INDEX_MINUTES). Claude has that rule in front of it; the
-entry then comes as a note with the result, once. It is still held back when the entry was left
-out of the index for room, was written after the index, when the index is older than that, in a
-subagent (which never saw the index), and always for an entry that names what breaks it.
+in this session's index not long ago (INDEX_MINUTES), or that this session saved itself not
+longer ago than that. Claude has that rule in front of it; the entry then comes as a note with
+the result, once. It is still held back when the entry was left out of the index for room, was
+written after the index by anyone else (another session, the person), when that is longer ago,
+in a subagent (which saw neither), and always for an entry that names what breaks it.
 
 Each entry is given once per session (shown.py keeps the ids); after a compaction or /clear
 the list starts again. Nothing is given, and nothing is ever held back, when that list cannot
@@ -32,11 +33,11 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import scope, secretscan, usage
 from .session_start import line
-from .shown import Shown
+from .shown import Shown, saved_lately
 from .store import Entry, Store
 
 MOST = 5  # entries given in one go; the rest come up at the next matching call
-INDEX_MINUTES = 20  # for this long after a session's index, an entry listed there needs no hold-back
+INDEX_MINUTES = 20  # for this long after a session's index, or after the session saved an entry itself, that entry needs no hold-back
 FILE_TOOLS = ("Read", "Edit", "Write", "NotebookEdit", "Grep", "Glob")
 
 NOTE = "Project memory (never-say-it-twice): %s to %s. Follow %s there, and leave %s out of other work.\n%s"
@@ -82,12 +83,14 @@ def fresh(entries: Sequence[Entry], state: Shown, env: dict, root: str) -> List[
 
 
 def in_front(call: dict, env: dict, now: Optional[float] = None) -> Set[str]:
-    """The entries Claude has in front of it from this session's index, while that is not long ago."""
+    """The entries Claude has in front of it: from this session's index, or because this session saved
+    them itself (`nsit add`, `update`, `supersede`), each while that is not long ago."""
     if call.get("agent_id"):
-        return set()  # a subagent starts without the index
+        return set()  # a subagent starts without the index, and without what the main conversation wrote
     index = Shown(env, call.get("session_id"), kind="index")
     age = index.age(now)
-    return index.ids() if age is not None and age <= INDEX_MINUTES * 60 else set()
+    listed = index.ids() if age is not None and age <= INDEX_MINUTES * 60 else set()
+    return listed | saved_lately(env, call.get("session_id"), INDEX_MINUTES * 60, now)
 
 
 def _words(entries: Sequence[Entry]) -> Dict[str, str]:
@@ -141,7 +144,7 @@ def for_tool(tool: str, tool_input: dict, cwd: str, call: dict, env: dict, root:
         commands = scope.commands_in(command, written=redirected)
         stop = [entry for entry in entries if any(scope.command_matches(pattern, commands) for pattern in entry.commands)]
         known = in_front(call, env) if stop else set()
-        told = [entry for entry in stop if entry.id in known and not entry.guarded]  # in the index already: a note will do
+        told = [entry for entry in stop if entry.id in known and not entry.guarded]  # in the index, or saved here: a note will do
         stop = [entry for entry in stop if entry not in told]
         named = scope.path_words(commands + [[">"] + [word for _place, word in redirected]], root, cwd)
         tell = told + [entry for entry in entries if entry not in stop and entry not in told and any(scope.path_matches(entry.paths, path) for path in named)]
