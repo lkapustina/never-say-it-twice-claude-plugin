@@ -3,6 +3,8 @@
 Every text the write command is about to keep goes through scan(). It looks for
   - the shapes of well-known keys and tokens,
   - a value written next to a secret's name: `password=...`, "the password is ...", "login admin:...",
+  - a credential given as an argument on a command line: `--password ...`, `--token ...`, `mysql -p...`,
+    `docker login -p ...`, `sshpass -p ...`, `redis-cli -a ...`, `curl -u name:...`,
   - long random-looking strings,
   - the actual values in the project's own .env files and in the environment.
 A finding names the kind of secret and never repeats its value.
@@ -301,6 +303,86 @@ def _assigned(text: str) -> List[str]:
     return []
 
 
+# --- a credential given as an argument on a command line ---------------------------------------
+# A lesson from a failed command is where such a line comes from: the command that worked, as it was typed.
+#   `./export --user app --password VALUE`, `npm publish --token VALUE`: the value after a space, as after `=`.
+_OPTION_WORD = r"passw(?:or)?d|passwd|pass|pwd|passphrase|token|secret|api[-_]?key|access[-_]?key|secret[-_]?key|auth[-_]?token|client[-_]?secret"
+_LONG_OPTION = re.compile(
+    r"(?i)(?<![\w-])--(?P<name>(?!(?:no|ask|prompt|with|without|skip|show|hide|require|generate|random|stdin)[-_])"
+    r"(?:[a-z0-9]+[-_])*?(?:" + _OPTION_WORD + r"))(?P<joined>[ \t]+|=)[\"'`]?(?P<value>[^\s\"'`]+)"
+)
+_ONLY_PASS = re.compile(r"(?i)(?:^|[-_])pass$")  # `--pass=VALUE`: the one name of these that the check after `=` does not know
+_STARTS = r"(?<![\w.-])"
+_SAME_COMMAND = r"(?![\w-])[^\n|;&]{0,200}?\s"
+_VALUE = r"[\"'`]?(?P<value>[^\s\"'`]+)"
+# `mysql -u root -pVALUE shop`: joined to -p. `-p` alone, or with a space after it, asks for the password and holds none.
+_JOINED = re.compile(_STARTS + r"(?P<program>mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mariadb(?:-dump|-admin|-import|-check)?)" + _SAME_COMMAND + r"-p" + _VALUE)
+# `docker login -u ci -p VALUE host`, `sshpass -p 'VALUE' ssh ...`, `redis-cli -a VALUE ping`.
+_AFTER_A_LETTER = (
+    ("-p", re.compile(
+        _STARTS + r"(?P<program>(?:docker|podman|nerdctl|buildah)\s+login|helm\s+registry\s+login|sshpass|mongo(?:sh|dump|restore|export|import)?)"
+        + _SAME_COMMAND + r"-p\s*" + _VALUE
+    )),
+    ("-a", re.compile(_STARTS + r"(?P<program>redis-cli)" + _SAME_COMMAND + r"-a\s+" + _VALUE)),
+)
+# `curl -u name:VALUE https://...`, `wget --user name:VALUE`, `http -a name:VALUE` (`-a` and `--auth` are httpie's).
+_NAME_AND_VALUE = re.compile(
+    _STARTS + r"(?P<program>curl|wget|xh|https?)(?=\s)" + _SAME_COMMAND
+    + r"(?P<option>-u|-U|--user|--proxy-user|-a|--auth)(?:\s+|=|(?<=-[uU])(?=\S))[\"'`]?[^\s:\"'`=]+:(?P<value>[^\s\"'`]+)"
+)
+_HTTPIE = ("http", "https", "xh")
+# "Log in to the admin panel with admin / VALUE": a name and a password with a slash between them.
+_LOGIN_SLASH = re.compile(
+    r"(?i)\b(?P<name>log[ -]?ins?|logons?|sign[ -]?ins?|credentials?|creds|accounts?|basic[ -]auth)\b"
+    r"[^.!?\n]{0,60}?(?<![\w/.:@-])[A-Za-z0-9][\w.@+-]{1,39}\s+/\s+(?P<value>[^\s\"'`,;:/)]{4,})"
+)
+_ENDS_A_SENTENCE = ".,;:!?)"
+
+
+def _as_after_equals(kind: str, value: str) -> bool:
+    """Whether the word after `--password` or `--token` is taken for the value, by the measure used after `=`."""
+    lower = value.lower()
+    if not value or value.startswith("-") or _placeholder(value) or _a_file(value) or lower in _ORDINARY or lower in _AFTER_PASSWORD:
+        return False  # another option, a pointer to the value, or the next word of a sentence
+    if kind == "password":
+        return len(value) >= 4
+    digit = any(char.isdigit() for char in value)
+    mixed = value != value.lower() and value != value.upper()
+    return (digit and len(value) >= 4) or (mixed and len(value) >= 6) or len(value) >= 8
+
+
+def _on_a_command_line(text: str) -> List[str]:
+    for match in _LONG_OPTION.finditer(text):
+        name = match.group("name")
+        if match.group("joined") == "=" and not _ONLY_PASS.search(name):
+            continue  # `--password=VALUE` and the like are found above, next to the name
+        kind = "password" if _SAYS_PASSWORD.search(name) else "secret"
+        if _as_after_equals(kind, match.group("value").rstrip(_ENDS_A_SENTENCE)):
+            return [_pointed_out(kind, 'right after "--%s"' % name)]
+    for match in _JOINED.finditer(text):
+        value = match.group("value").rstrip(_ENDS_A_SENTENCE)
+        if value and not _placeholder(value):
+            return [_pointed_out("password", 'joined to "-p" of %s' % match.group("program"))]
+    for letter, pattern in _AFTER_A_LETTER:
+        for match in pattern.finditer(text):
+            value = match.group("value").rstrip(_ENDS_A_SENTENCE)
+            if not value.startswith("-") and _reads_as_value(value):
+                return [_pointed_out("password", 'after "%s" of %s' % (letter, " ".join(match.group("program").split())))]
+    for match in _NAME_AND_VALUE.finditer(text):
+        value = match.group("value").rstrip(_ENDS_A_SENTENCE)
+        option, program = match.group("option"), match.group("program")
+        if option in ("-a", "--auth") and program not in _HTTPIE:
+            continue
+        if value and not _placeholder(value):
+            return ['the name:password pair after "%s" of %s, whose second half reads as the password itself' % (option, program)]
+    for match in _LOGIN_SLASH.finditer(text):
+        value = match.group("value").rstrip(".!?")
+        typed = any(char.isdigit() for char in value) or any(char in "!@#$%^&*+=?~" for char in value)
+        if typed and not _A_NUMBER.match(value) and _reads_as_value(value):
+            return ['the name / password pair after "%s", whose second half reads as the password itself' % match.group("name")]
+    return []
+
+
 def _random_looking(text: str) -> List[str]:
     for match in _TOKEN.finditer(text):
         for part in re.split(r"[_-]+", match.group(0)):
@@ -430,6 +512,7 @@ def scan(text: str, known: Sequence[Known] = ()) -> List[str]:
             found.append("the value of %s from %s" % (name, where))
     found += [kind for kind, shape in _SHAPES if shape.search(text)]
     found += _assigned(text)
+    found += _on_a_command_line(text)
     found += _random_looking(text)
     return found
 

@@ -106,7 +106,7 @@ The index stays under Claude Code's limit for a hook's output. Up to about 25 en
 - **A block is not a sandbox.** It does not see a command run inside a script, a Makefile target, `xargs` or another program, a file changed by a program whose command line does not name it (`git reset --hard`, a generator), a wording the pattern does not cover (`git push origin HEAD:main`), or tools other than Bash, Edit, Write and NotebookEdit.
 - **The reminder to record is pattern matching.** On messages written for the test it caught about three of four that should be recorded, and almost no plain task request. A wish passed on from a named person ("Marta wants handlers to return plain dicts") gets the line too; about half of the messages where a named person wants something for the task at hand only get it as well. It misses a standing order that reads like a task ("Do not add comments that restate the code"). Claude is also told at the start of each session what is worth recording.
 - **Finding lines in `CLAUDE.md` is word matching.** After a new entry it found 84% of the lines on the same subject in a test set, and about one line in three it pointed at was about something else; Claude reads them and decides. Paraphrases that share no word are missed.
-- **The secret check is pattern matching** too: known key formats, values that look random, values from `.env` files, wordings like "the password is …". It can refuse a harmless value, and a secret in an unusual shape can get through.
+- **The secret check is pattern matching** too: known key formats, values that look random, values from `.env` files, wordings like "the password is …", and a password or token typed as a command-line argument (`--password …`, `mysql -p…`, `docker login -p …`, `curl -u name:…`). It can refuse a harmless value, and a secret in an unusual shape can get through: a short option of a program it does not know, for one.
 - **A failure behind a pipe is found by its output.** `make test 2>&1 | tail -20` ends with 0, so the plugin reads the output for what only a failed program prints (`make: *** … Error 1`, "command not found", "No module named", a test runner's line for a failed run). On a test set written for it, it saw 42 of 50 hidden failures and took 3 of 60 good calls for one; those three were linter reports, which no longer count. A program that fails without such a sign is missed.
 - A failed command is asked about only when its output looks like a lesson or it stays unsolved in the turn; a lesson hidden in an ordinary test failure is not noticed.
 - Tested on Linux with Python 3.12 and bash. The code is written for Python 3.8 and POSIX sh; macOS and zsh were not run.
@@ -125,7 +125,7 @@ Then delete `.never-say-it-twice/` in a project if you no longer want its memory
 python3 -m unittest discover -s solution/tests
 ```
 
-About 540 tests, standard library only. `./check` checks the repository before hand-in.
+About 550 tests, standard library only. `./check` checks the repository before hand-in.
 
 ## How it was built
 

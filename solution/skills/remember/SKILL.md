@@ -167,7 +167,7 @@ The index at the start of the session, or a note next to a message, tells you wh
 
 ## Never a secret
 
-Never put a secret value in an entry: no key, token, password, connection string, or value from an `.env` file. Say where the value lives instead: "the Stripe key is STRIPE_SECRET_KEY in .env".
+Never put a secret value in an entry: no key, token, password, connection string, or value from an `.env` file. Say where the value lives instead: "the Stripe key is STRIPE_SECRET_KEY in .env". This holds for a command you quote in a lesson too: when the command that worked carried a password or a token as an argument, write the variable or a placeholder in its place (`mysql -u root -p"$DB_PASSWORD" shop`, `curl -u "$API_USER:$API_PASS" …`, `--token <token>`).
 
 ## After writing
 

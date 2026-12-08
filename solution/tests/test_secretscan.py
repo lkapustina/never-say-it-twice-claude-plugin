@@ -322,5 +322,117 @@ class ProjectSecretsTest(ProjectCase):
         self.assertEqual(secretscan.project_secrets(os.path.join(self.root, "missing"), {}), [])
 
 
+# Made-up credentials as somebody types them on a command line, joined at run time like the ones above.
+TYPED = fake("Tiger-", "Lily-42")
+ISSUED = fake("Zx81kQw7", "Lm2Bn6")
+PASSWORD = "the word %s, which reads as the password itself"
+PAIR = 'the name:password pair after "%s" of %s, whose second half reads as the password itself'
+
+
+class CommandLineTest(ProjectCase):
+    """A credential given as an argument on a command line: where a lesson from a failed command would carry one."""
+
+    REFUSED = (
+        ("./export --user app --password " + TYPED, PASSWORD % 'right after "--password"'),
+        ("npm publish --token " + ISSUED, 'the word right after "--token", which reads as the secret itself'),
+        ("mysql -u root -p" + TYPED + " shop", PASSWORD % 'joined to "-p" of mysql'),
+        ("docker login -u ci -p " + TYPED + " registry.example.com", PASSWORD % 'after "-p" of docker login'),
+        ("sshpass -p '" + TYPED + "' ssh deploy@10.0.0.5", PASSWORD % 'after "-p" of sshpass'),
+        ("redis-cli -a " + TYPED + " flushall", PASSWORD % 'after "-a" of redis-cli'),
+        ("curl -u deploy:" + TYPED + " https://api.example.com/health", PAIR % ("-u", "curl")),
+        ("Log in to the admin panel with admin / " + TYPED + ".", 'the name / password pair after "Log in", whose second half reads as the password itself'),
+    )
+    SAVED = (
+        "mkdir -p build/out", "cp -p a b", "git log -p", "grep -a text file",
+        "ssh -p 2222 deploy@10.0.0.5", "psql -U app -p 5433 shop", "docker run -p 8080:80 -u node api:dev",
+        "pytest -p no:cacheprovider", "npm publish --tag next",
+        "mysql -u root -p shop", "mysql -u root -p",
+        'curl -u "$API_USER:$API_PASS" https://api.example.com/health', 'redis-cli -a "$REDIS_PASSWORD" ping',
+        "Sign in with Google / GitHub on staging.", "Log in with your email / password.",
+    )
+
+    def test_every_line_that_must_be_refused(self):
+        for text, kind in self.REFUSED:
+            self.assertEqual(secretscan.scan(text), [kind], kind)
+            self.assertEqual(secretscan.scan("It only works as `%s` here." % text.rstrip(".")), [kind], kind)  # as a rule would quote it
+            for value in (TYPED, ISSUED, TYPED[:5], ISSUED[:6]):
+                self.assertNotIn(value, kind)  # a finding names the place and never the value
+
+    def test_every_line_that_must_still_be_saved(self):
+        for text in self.SAVED:
+            self.assertEqual(secretscan.scan(text), [], text)
+            self.assertEqual(secretscan.scan("Run `%s` before the deploy." % text.rstrip(".")), [], text)
+
+    def test_each_long_option_with_a_space_as_with_an_equals_sign(self):
+        for option in ("--password", "--passwd", "--pass", "--token", "--secret", "--api-key", "--access-key", "--auth-token"):
+            for text in ("tool %s %s" % (option, ISSUED), "tool %s '%s' --verbose" % (option, ISSUED), "tool %s=%s" % (option, ISSUED)):
+                self.assertTrue(secretscan.scan(text), text.replace(ISSUED, "..."))
+            for value in ("$DEPLOY_SECRET", '"$DEPLOY_SECRET"', "${DEPLOY_SECRET}", "<value>", "***", "xxxx", "--verbose"):
+                self.assertEqual(secretscan.scan("tool %s %s" % (option, value)), [], option + " " + value)
+        self.assertTrue(secretscan.scan("tool --db-password " + TYPED))  # a longer name that ends in the word
+
+    def test_each_program_whose_short_option_takes_the_password(self):
+        for text in (
+            "mysql -u root -p%s shop", "mysqldump -u root -p%s shop > dump.sql", "mysqladmin -u root -p%s status", "mariadb -u root -p%s shop",
+            "mysql -uroot -p'%s' shop", "docker login -u ci -p %s registry.example.com", "sshpass -p '%s' ssh deploy@10.0.0.5", "sshpass -p%s ssh deploy@10.0.0.5",
+            "redis-cli -a %s flushall", "redis-cli -h cache -a %s ping",
+        ):
+            self.assertTrue(secretscan.scan(text % TYPED), text)
+        for text in (
+            "mysql -u root -p$DB_PASSWORD shop", 'mysql -u root -p"$DB_PASSWORD" shop', "mysql -u root -p<password> shop", "mysqldump -u root -p*** shop", "mariadb -pxxxx shop",
+            "docker login -u ci -p $REGISTRY_PASSWORD registry.example.com", "docker login -u ci -p *** registry.example.com", "docker login -u ci --password-stdin registry.example.com",
+            "sshpass -p <password> ssh deploy@10.0.0.5", 'sshpass -p "$SSH_PASS" ssh deploy@10.0.0.5', "sshpass -e ssh deploy@10.0.0.5",
+            "redis-cli -a xxxx ping", "redis-cli -a $REDIS_PASSWORD --no-auth-warning ping",
+            "mysql -h db -P 3306 -u app -p app_db", "mysql -p prompts for the password.", "docker login -p is deprecated; use --password-stdin.",
+        ):
+            self.assertEqual(secretscan.scan(text), [], text)
+
+    def test_a_name_and_a_password_after_the_user_option(self):
+        for text in (
+            "curl -u deploy:%s https://api.example.com/health", "curl --user deploy:%s https://api.example.com", "curl -udeploy:%s https://api.example.com",
+            "wget --user deploy:%s https://example.com/file", "wget --user=deploy:%s https://example.com/file", "http -u deploy:%s example.com", "http -a deploy:%s GET example.com",
+        ):
+            self.assertTrue(secretscan.scan(text % TYPED), text)
+        for text in (
+            'curl -u "$API_USER:$API_PASS" https://api.example.com/health', "curl -u ${API_USER}:${API_PASS} https://api.example.com", "curl -u deploy:<password> https://api.example.com",
+            "curl -u deploy:*** https://api.example.com", "curl -u deploy:xxxx https://api.example.com", "curl -u deploy https://api.example.com:8443/health",
+            "curl --user-agent 'Mozilla: 5.0' https://example.com", "curl -H 'Accept: application/json' https://example.com:8443", "curl -a -T notes.txt ftp://files.example.com/notes.txt",
+            "git push -u origin feature:main", "docker run -u 1000:1000 api:dev",
+        ):
+            self.assertEqual(secretscan.scan(text), [], text)
+
+    def test_a_login_pair_with_a_slash(self):
+        for text in ("Log in to the admin panel with admin / %s.", "The staging credentials are admin / %s", "Use the account deploy / %s for the demo.", "Login: admin / %s"):
+            self.assertTrue(secretscan.scan(text % TYPED), text)
+        for text in (
+            "Sign in with Google / GitHub on staging.", "Log in with your email / password.", "The account page has login / logout links.", "Accounts are free / pro.",
+            "Log in on staging / production.", "Login attempts are capped at 5 / 15min per IP.", "Credentials rotate every 30 / 90 days.",
+            "Log in with admin / <password>.", "Log in with admin / $ADMIN_PASSWORD.", "Log in with admin / ***.",
+        ):
+            self.assertEqual(secretscan.scan(text), [], text)
+
+    def test_words_about_an_option_are_no_value(self):
+        for text in (
+            "Do not pass --password flag on the command line.", "The --token option reads NPM_TOKEN.", "Use --password and --user together.", "gh auth login --with-token < token.txt",
+            "pg_dump --no-password shop", "ansible-playbook site.yml --ask-vault-pass -i inventory", "tool --token ./secrets/token.txt",
+        ):
+            self.assertEqual(secretscan.scan(text), [], text)
+
+    def test_nsit_refuses_such_a_lesson_and_saves_the_others(self):
+        for index, (text, kind) in enumerate(self.REFUSED):
+            rule = "Run `%s`." % text if not text.startswith("Log in") else text
+            code, out, err = self.nsit("add", "--id", "refused-%d" % index, "--source", "failure", "--everywhere", "--rule", rule, "--why", "The plain command fails here.")
+            self.assertEqual((code, out), (4, ""), kind)
+            self.assertIn(kind, err)
+            self.assertNotIn(TYPED, err)
+            self.assertNotIn(ISSUED, err)
+        self.assertEqual(self.files(), [])
+        for index, text in enumerate(self.SAVED):
+            rule = "Run `%s`." % text if text[:1].islower() or text.startswith("./") else text
+            code, _out, err = self.nsit("add", "--id", "saved-%d" % index, "--source", "failure", "--everywhere", "--rule", rule, "--why", "The plain command fails here.")
+            self.assertEqual((code, err), (0, ""), text)
+            os.remove(self.store.path("saved-%d" % index))
+
+
 if __name__ == "__main__":
     unittest.main()
